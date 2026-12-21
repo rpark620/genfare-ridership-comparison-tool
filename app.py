@@ -1,8 +1,11 @@
 import datetime as dt
 import time
+import hashlib
+from day_view import DIMS, day_clause, trips
 import tempfile
 from pathlib import Path
 import pandas as pd
+import altair as alt
 import streamlit as st
 from engine import Report, unpack, CODES, quote
 from reported import Summary
@@ -18,7 +21,7 @@ h1{letter-spacing:-.035em} h3{letter-spacing:-.015em}
     unsafe_allow_html=True,
 )
 st.caption(
-    "GENFARE   /   IMPLEMENTATION ENGINEERING                                   •   V5.2"
+    "GENFARE   /   IMPLEMENTATION ENGINEERING                                   •   V5.3"
 )
 st.title("Ridership reconciliation")
 state = st.session_state
@@ -169,6 +172,293 @@ def choose(label, options):
     )
 
 
+def pick_row(frame, key, labels, rows=7):
+    selected = st.dataframe(
+        frame,
+        hide_index=True,
+        width="stretch",
+        height=min(38 + 35 * rows, 38 + 35 * len(frame)),
+        key=key,
+        on_select="rerun",
+        selection_mode="single-row",
+        column_config=labels,
+    )
+    indices = selected.selection.rows
+    return frame.iloc[indices[0]] if indices and indices[0] < len(frame) else None
+
+
+def chart_day(data, tag, reported):
+    values = data.sort_values("service_day").copy()
+    values["day_label"] = pd.to_datetime(values.service_day).dt.strftime(
+        "%m/%d" if values.service_day.str[:4].nunique() == 1 else "%y/%m/%d"
+    )
+    order = values.day_label.tolist()
+    title = "Rider difference" if reported else "Event gap"
+    focus = alt.selection_point(
+        name="pickday", fields=["service_day"], toggle=False, clear="dblclick"
+    )
+    stride = max(1, (len(order) + 29) // 30)
+    plot = (
+        alt.Chart(values)
+        .mark_bar(cursor="pointer", cornerRadiusEnd=3)
+        .encode(
+            x=alt.X(
+                "day_label:N",
+                sort=order,
+                title=None,
+                axis=alt.Axis(
+                    values=order[::stride],
+                    labelAngle=-40 if len(order) > 14 else 0,
+                    labelOverlap=True,
+                ),
+            ),
+            y=alt.Y(
+                "difference:Q",
+                title=title,
+                axis=alt.Axis(format="~s"),
+                scale=alt.Scale(zero=True),
+            ),
+            color=alt.condition(
+                alt.datum.difference < 0, alt.value("#CD5945"), alt.value("#118379")
+            ),
+            opacity=alt.condition(focus, alt.value(1), alt.value(0.42)),
+            tooltip=[
+                alt.Tooltip("service_day:N", title="Day"),
+                alt.Tooltip("GFL:Q", title="GFL riders", format=","),
+                alt.Tooltip(
+                    "GDS:Q",
+                    title="GDS riders" if reported else "GDS events",
+                    format=",",
+                ),
+                alt.Tooltip("difference:Q", title=title, format="+,"),
+            ],
+        )
+        .add_params(focus)
+    )
+    baseline = (
+        alt.Chart(pd.DataFrame({"level": [0]}))
+        .mark_rule(color="#839298")
+        .encode(y="level:Q")
+    )
+    selected = st.altair_chart(
+        (baseline + plot).properties(height=245),
+        width="stretch",
+        key=tag + "_chart",
+        on_select="rerun",
+        selection_mode="pickday",
+    )
+    points = selected["selection"].get("pickday", [])
+    if points:
+        matches = data[data.service_day == points[0].get("service_day")]
+        if len(matches) == 1:
+            return matches.iloc[0]
+    return None
+
+
+def overview_charts():
+    for i, summary in enumerate(r.summaries):
+        if len(r.summaries) > 1:
+            st.write(summary.name)
+        parent = "covered and (" + summary.predicate + ")"
+        valid = summary.dated and summary.confirmed and not summary.comparison.empty
+        if valid:
+            st.subheader("Daily ridership difference")
+            st.caption(
+                "GFL riders minus RouteSum riders · Shared reporting days · Independent of fare exclusions"
+            )
+            daily = summary.comparison.groupby("Period", as_index=False)[
+                ["GFL", "GDS", "Difference"]
+            ].sum()
+        else:
+            daily = df(f"""select service_day,sum(if(src='GFL',riders,0))::bigint GFL,
+                sum(if(src='GDS',riders,0))::bigint GDS,sum(if(src='GFL',riders,-riders))::bigint difference
+                from results where {parent} group by all order by service_day""")
+            if daily.empty:
+                continue
+            st.subheader("Daily event gap")
+            st.caption(
+                "GFL riders minus GDS candidate events · Active exclusions apply. For daily ridership differences, use By Route-Date and verify full days."
+            )
+        inspect_day(
+            daily, parent, reported=valid, identifier="overview" + str(i), chart=True
+        )
+
+
+def inspect_day(
+    source, parent, by_bus=False, reported=False, identifier="main", chart=False
+):
+    # Key selections to the exact scope to avoid carrying a row index to a different date.
+    tag = (
+        f"day_{identifier}_{state.get('editor_revision',0)}_{state.get('detail_revision',0)}_"
+        + hashlib.sha256(parent.encode()).hexdigest()[:16]
+    )
+    fields = {
+        "service_day": "Date",
+        "garage": "Garage",
+        "bus": "Bus",
+        "route": "Route",
+        "run": "Run / block",
+        "trip": "Trip",
+        "GFL": "GFL riders",
+        "GDS": "GDS riders" if reported else "GDS events",
+        "difference": "Rider gap" if reported else "Event gap",
+        "gap": "Event gap",
+        "exceptions": "Exceptions",
+        "first_seen": "First event",
+        "last_seen": "Last event",
+    }
+    data = source.copy().rename(
+        columns={"Period": "service_day", "Difference": "difference"}
+    )
+    data["service_day"] = pd.to_datetime(data.service_day).dt.strftime("%Y-%m-%d")
+    if data.empty:
+        st.info("No events in this selection.")
+        return
+    item = None
+    if chart:
+        st.caption(
+            "Select a bar or a date row to investigate. Red shows fewer GFL riders and teal shows more. Only dates with activity are plotted."
+        )
+        item = chart_day(data, tag, reported)
+    else:
+        st.caption(
+            "Select a row to inspect "
+            + (
+                "that bus on that date."
+                if by_bus
+                else "that date across the selected garages and buses."
+            )
+        )
+    if item is None:
+        item = pick_row(data, tag, fields)
+    label = (
+        "Bus comparison"
+        if by_bus
+        else ("Daily reported riders" if reported else "Daily activity")
+    )
+    st.download_button(
+        "Download " + label,
+        safe(data),
+        label + ".csv",
+        "text/csv",
+        key=tag + "_csv",
+        on_click="ignore",
+    )
+    if item is None:
+        return
+    day = item.service_day
+    filters = {k: item[k] for k in ("garage", "bus")} if by_bus else {}
+    condition = day_clause(parent, day, **filters)
+    title = day + (f"  ·  Garage {item.garage}  ·  Bus {item.bus}" if by_bus else "")
+    sub = tag + "_" + str(int(item.name))
+    with st.container(border=True):
+        head, back = st.columns([4, 1])
+        head.subheader(title)
+        if back.button("Close details", key=sub + "_back", width="stretch"):
+            state["detail_revision"] = state.get("detail_revision", 0) + 1
+            st.rerun()
+        groups = trips(r, condition)
+        if reported:
+            st.write(
+                f"Reported rider difference **{int(item.difference):+,}**. The event investigation below respects accounted-for fares. GDS events may include non-ridership activity."
+            )
+        if groups.empty:
+            st.info(
+                "No remaining event records for this day. Check accounted-for fares and source coverage."
+            )
+            return
+        x, y = int(groups.GFL.sum()), int(groups.GDS.sum())
+        for cell, name, val in zip(
+            st.columns(4),
+            ["GFL riders", "GDS events", "Event gap", "Exception rows"],
+            [fmt(x), fmt(y), f"{x-y:+,}", fmt(groups.exceptions.sum())],
+        ):
+            cell.metric(name, val)
+        if (x == 0 and y > 0) or (y == 0 and x > 0):
+            st.info(
+                "Only "
+                + ("GDS" if y else "GFL")
+                + " has counted activity in this selection. Check time coverage and assignments before attributing a cause."
+            )
+        st.markdown("**Bus, route, run and trip breakdown**")
+        st.caption(
+            "Select a trip to narrow the transactions. A negative gap means more GDS events than GFL riders. Times show the first and last selected events."
+        )
+        focus = st.toggle(
+            "Only groups with differences", value=False, key=sub + "_gaps"
+        )
+        shown = groups[(groups.gap != 0) | (groups.exceptions > 0)] if focus else groups
+        if shown.empty:
+            st.info("All groups balance with no flagged records.")
+            return
+        trip = pick_row(shown, sub + f"_trip_{focus}", fields)
+        st.download_button(
+            "Download trip breakdown",
+            safe(shown),
+            f"Trips_{day}.csv",
+            "text/csv",
+            key=sub + "_groups",
+            on_click="ignore",
+        )
+        if trip is not None:
+            condition = day_clause(condition, day, **{k: trip[k] for k in DIMS})
+            st.write(
+                f"**Bus {trip.bus} · Route {trip.route} · Run {trip.run} · Trip {trip.trip}**"
+            )
+            st.caption("Deselect the trip to see the day again.")
+        elif focus:
+            condition += f" and (garage,bus,route,run,trip) in (select (garage,bus,route,run,trip) from results where {condition} group by garage,bus,route,run,trip having sum(if(src='GFL',riders,-riders))<>0 or countif(status<>'Matched')>0)"
+        st.markdown("**Transactions for this selection**")
+        modes = {
+            "Exceptions": "status<>'Matched'",
+            "All events": "true",
+            "GDS only": "src='GDS'",
+            "GFL only": "src='GFL'",
+        }
+        key = (
+            sub + f"_events_{focus}_" + (str(trip.name) if trip is not None else "day")
+        )
+        mode = st.radio(
+            "Show transactions",
+            list(modes),
+            index=(
+                0
+                if (trip.exceptions if trip is not None else shown.exceptions.sum())
+                else 1
+            ),
+            horizontal=True,
+            key=key,
+        )
+        events = df(
+            f"""select src,ts,garage,bus,box,route,run,trip,fare,product,kind,riders as units,
+            status,gap_hint,gfl_day,gds_day from results where {condition} and {modes[mode]} order by ts,bus,src,seq"""
+        )
+        st.caption(
+            f"{len(events):,} rows · GFL units are riders. GDS units are candidate events. Downloads omit card data, driver identifiers and coordinates."
+        )
+        if not events.empty:
+            st.dataframe(
+                events,
+                hide_index=True,
+                width="stretch",
+                column_config={
+                    **fields,
+                    "src": "Source",
+                    "ts": "Timestamp",
+                    "box": "Farebox",
+                    "status": "Finding",
+                },
+            )
+            st.download_button(
+                "Download selected transactions",
+                safe(events),
+                f"Transactions_{day}.csv",
+                "text/csv",
+                key=key + "_csv",
+                on_click="ignore",
+            )
+
+
 def fmt(v):
     return f"{int(v):,}"
 
@@ -272,11 +562,13 @@ if page in ("Overview", "Ridership configuration"):
                     f"{len(x.usable)} shared days · {x.skipped} days withheld · {x.removed:,} GFL riders omitted by the route filter in selected locations."
                 )
         if not available:
+            overview_charts()
             st.stop()
         if not r.summaries[0].confirmed:
             st.info(
                 "RouteSum provides whole-day or period totals. Confirm complete calendar days in Source reports and comparison settings and reconcile again to compare totals. Event investigation uses only overlapping observed times."
             )
+            overview_charts()
             st.stop()
         allrows = pd.concat(available, ignore_index=True)
         st.subheader("Shared reporting periods")
@@ -294,6 +586,7 @@ if page in ("Overview", "Ridership configuration"):
             st.warning(
                 f"{r.unknown:,} source rows have unresolved locations. Review Coverage before interpreting the difference."
             )
+        overview_charts()
         for i, summary in enumerate(r.summaries):
             if summary.comparison.empty:
                 continue
@@ -322,23 +615,15 @@ if page in ("Overview", "Ridership configuration"):
                     "Other riders are the remainder after the listed keys and presets. This breakdown uses no TTP estimates."
                 )
 
-            if summary.dated:
-                table(
-                    rows.groupby("Period", as_index=False)[
-                        ["GFL", "GDS", "Difference"]
-                    ].sum(),
-                    f"Daily reported riders {i+1}",
-                )
-            else:
-                st.caption(
-                    "By Route is a period total. Daily differences require By Route-Date."
-                )
             table(
                 rows.sort_values("Difference", key=lambda x: x.abs(), ascending=False),
                 f"Reported routes {i+1}",
             )
     else:
         st.subheader("Ridership configuration")
+        st.write(
+            "Use this to check whether a Key or TTP counted riders in Legacy before treating its events as missing boardings."
+        )
         st.caption(
             "Evidence comes from each entire RouteSum export. These are inferred settings. Confirm them against the Legacy configuration before changing a fare."
         )
@@ -399,6 +684,9 @@ if page in ("Overview", "Ridership configuration"):
     st.stop()
 if page == "Coverage":
     st.subheader("Source coverage")
+    st.write(
+        "Start here if data appears missing. Compare the dates, garages and hours in each file and see which events fell outside the shared windows."
+    )
     st.caption(
         "Coverage uses all dated input rows before fare selection. Intervals describe observed activity. A gap alone cannot prove a system outage."
     )
@@ -651,12 +939,26 @@ if page == "Keys & TTPs":
     )
 elif page == "Garage & bus gaps":
     st.subheader("Garage and bus activity")
-    table(
-        df(
-            f"select garage,service_day,bus,{agg} from scope group by all order by abs(difference) desc"
-        ),
-        "Bus comparison",
+    display = st.radio(
+        "Group activity by",
+        ["Bus and day", "Day"],
+        horizontal=True,
+        key="view_activity",
     )
+    by_bus = display == "Bus and day"
+    dims = "garage,service_day,bus" if by_bus else "service_day"
+    activity = df(
+        f"select {dims},{agg} from scope group by all order by abs(difference) desc,service_day"
+        + (",garage,bus" if by_bus else "")
+    )
+    inspect_day(
+        activity,
+        where,
+        by_bus=by_bus,
+        identifier="bus" if by_bus else "daily",
+        chart=not by_bus,
+    )
+    st.markdown("**Activity gaps across the sidebar selection**")
     st.caption(
         "One-sided activity in 30-minute windows across the shared period. Times show observed events, not the exact start and end of an outage. See Coverage for absent garages and days."
     )
@@ -671,6 +973,9 @@ elif page == "Garage & bus gaps":
         "Activity gaps",
     )
 elif page == "Transactions":
+    st.write(
+        "Inspect individual events from both systems and export the rows that need investigation. Set the date or bus in the sidebar, or open a day directly in Garage & bus gaps."
+    )
     st.caption(
         "All exceptions includes one-sided bus windows and suspected shifts. Unexplained only focuses on remaining unmatched events, counts and possible fare mismatches."
     )

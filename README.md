@@ -1,4 +1,4 @@
-# Genfare Ridership Reconciler 5.2
+# Genfare Ridership Reconciler 5.3
 
 ## Run or deploy
 
@@ -35,3 +35,11 @@ Use one agency and one local time zone per analysis. All three inputs are requir
 - Transactions exports selected exceptions as CSV. After any reanalysis prepare a fresh export. Driver IDs, card details, GPS and track data are omitted. Operational details remain. Review your organization's rules before sharing.
 
 For upgrades from 5.1, deploy the files together including reported.py. The previous legacy_routesum.py parser is no longer used.
+
+## Daily chart and investigation in 5.3
+
+Overview plots GFL minus RouteSum riders by day when By Route-Date and complete calendar days are available. With period-only reports or partial days, Overview plots GFL riders minus GDS candidate events inside observed coverage. Negative values are red. Positive values are teal. A date with zero difference can be opened via the row below the chart.
+
+Select a bar or date to see its details. In Garage & bus gaps choose Bus and day for a single vehicle or Day to combine the vehicles in the current filters. The row selector opens the breakdown below the table without changing the sidebar date range. Select a trip to see just its records. Deselect it to return to the day. Close details to clear the selection. Overview uses the report scope. The bus view retains sidebar filters. Both investigations retain accounted-for exclusions.
+
+Exceptions is the initial transaction view when flagged rows exist. Choose All events for matched records too. The transaction CSV contains only the displayed selection. A net event gap can include assignment differences, fare coding differences or non-ridership activity. Verify totals against the reported scope before concluding that riders are missing.
