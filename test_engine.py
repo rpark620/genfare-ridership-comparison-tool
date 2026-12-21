@@ -16,13 +16,13 @@ class EngineTests(unittest.TestCase):
             (
                 "Location,Transaction Time,Bus Number,Route,Run,Trip,Key/TTP,Ridership"
                 if g
-                else "GDS\nLocation,date_time,bus,Route,Block,Trip,Keys,Transaction_Types"
+                else "GDS\nLocation,date_time,bus,Route,Block,Trip,Keys,Transaction_Types,Ridership"
             )
         ]
         for day, time, bus, garage in events:
             rows.append(
                 f"{garage},12/{day:02}/2026 {time},{bus},10,22,4,"
-                + ("Key SEVEN,1" if g else "7,119 - Got fare")
+                + ("Key SEVEN,1" if g else "7,119 - Got fare,1")
             )
         f.write_text("\n".join(rows) + "\n")
         return f

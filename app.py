@@ -9,6 +9,11 @@ import altair as alt
 import streamlit as st
 from engine import Report, unpack, CODES, quote
 from reported import Summary
+from rider_scope import fare_report
+
+RIDER_AGG = """sum(if(src='GFL',riders,0))::bigint GFL,sum(if(src='GDS',riders,0))::bigint GDS,
+ sum(if(src='GFL',riders,-riders))::bigint difference"""
+DETAIL_NOTE = "Partial rider detail. When GDS lacks rider quantities, only one-rider keys backed by RouteSum and manually verified one-rider TTPs qualify. The detail count must match RouteSum uses for that fare and route, by date when available. Unresolved groups are withheld on both sides. These allocations cannot identify individual riders with certainty."
 
 st.set_page_config(page_title="Genfare | Ridership", layout="wide")
 st.markdown(
@@ -21,7 +26,7 @@ h1{letter-spacing:-.035em} h3{letter-spacing:-.015em}
     unsafe_allow_html=True,
 )
 st.caption(
-    "GENFARE   /   IMPLEMENTATION ENGINEERING                                   •   V5.3"
+    "GENFARE   /   IMPLEMENTATION ENGINEERING                                   •   V5.4"
 )
 st.title("Ridership reconciliation")
 state = st.session_state
@@ -69,10 +74,6 @@ with st.expander(
         help="Check only when the exports span the whole day. Partial-day activity can be investigated, but RouteSum cannot be prorated.",
     )
     with st.popover("Advanced investigation settings", width="stretch"):
-        st.caption(
-            "These codes select GDS events for transaction matching only. Reported totals always come from RouteSum and GFL Ridership."
-        )
-        codes = st.text_input("GDS event codes for matching", CODES, on_change=reset)
         days = st.number_input(
             "Maximum suspected date offset in days", 1, 60, 7, on_change=reset
         )
@@ -113,7 +114,7 @@ if go:
             r.build(
                 files(gfl, "GFL"),
                 files(gds, "GDS"),
-                codes,
+                CODES,
                 summaries,
                 full,
                 days,
@@ -134,7 +135,7 @@ if go:
         st.stop()
 if "report" not in state:
     st.info(
-        "The overview compares reported rider counts. Use Transaction Detail to investigate individual events."
+        "The overview compares reported rider counts. Use Transaction Detail to investigate rider records."
     )
     st.stop()
 r = state.report
@@ -193,7 +194,7 @@ def chart_day(data, tag, reported):
         "%m/%d" if values.service_day.str[:4].nunique() == 1 else "%y/%m/%d"
     )
     order = values.day_label.tolist()
-    title = "Rider difference" if reported else "Event gap"
+    title = "Rider difference" if reported else "Rider gap"
     focus = alt.selection_point(
         name="pickday", fields=["service_day"], toggle=False, clear="dblclick"
     )
@@ -227,7 +228,7 @@ def chart_day(data, tag, reported):
                 alt.Tooltip("GFL:Q", title="GFL riders", format=","),
                 alt.Tooltip(
                     "GDS:Q",
-                    title="GDS riders" if reported else "GDS events",
+                    title="GDS riders",
                     format=",",
                 ),
                 alt.Tooltip("difference:Q", title=title, format="+,"),
@@ -274,10 +275,13 @@ def overview_charts():
                 sum(if(src='GDS',riders,0))::bigint GDS,sum(if(src='GFL',riders,-riders))::bigint difference
                 from results where {parent} group by all order by service_day""")
             if daily.empty:
+                st.info(
+                    "No supported daily rider allocation. Use By Route-Date for daily totals."
+                )
                 continue
-            st.subheader("Daily event gap")
+            st.subheader("Daily rider difference · supported fares only")
             st.caption(
-                "GFL riders minus GDS candidate events · Active exclusions apply. For daily ridership differences, use By Route-Date and verify full days."
+                "Partial rider comparison. Active exclusions apply. Use By Route-Date and verify full days for complete daily totals."
             )
         inspect_day(
             daily, parent, reported=valid, identifier="overview" + str(i), chart=True
@@ -300,19 +304,19 @@ def inspect_day(
         "run": "Run / block",
         "trip": "Trip",
         "GFL": "GFL riders",
-        "GDS": "GDS riders" if reported else "GDS events",
-        "difference": "Rider gap" if reported else "Event gap",
-        "gap": "Event gap",
+        "GDS": "GDS riders",
+        "difference": "Rider gap",
+        "gap": "Rider gap",
         "exceptions": "Exceptions",
-        "first_seen": "First event",
-        "last_seen": "Last event",
+        "first_seen": "First rider record",
+        "last_seen": "Last rider record",
     }
     data = source.copy().rename(
         columns={"Period": "service_day", "Difference": "difference"}
     )
     data["service_day"] = pd.to_datetime(data.service_day).dt.strftime("%Y-%m-%d")
     if data.empty:
-        st.info("No events in this selection.")
+        st.info("No supported riders in this selection.")
         return
     item = None
     if chart:
@@ -360,17 +364,19 @@ def inspect_day(
         groups = trips(r, condition)
         if reported:
             st.write(
-                f"Reported rider difference **{int(item.difference):+,}**. The event investigation below respects accounted-for fares. GDS events may include non-ridership activity."
+                f"Reported rider difference **{int(item.difference):+,}**. Trip totals below cover only allocatable riders."
             )
+        if r.estimated["GDS"]:
+            st.caption(DETAIL_NOTE)
         if groups.empty:
             st.info(
-                "No remaining event records for this day. Check accounted-for fares and source coverage."
+                "No supported rider records for this day. Check accounted-for fares and source coverage."
             )
             return
         x, y = int(groups.GFL.sum()), int(groups.GDS.sum())
         for cell, name, val in zip(
             st.columns(4),
-            ["GFL riders", "GDS events", "Event gap", "Exception rows"],
+            ["GFL riders", "GDS riders", "Rider gap", "Exception rows"],
             [fmt(x), fmt(y), f"{x-y:+,}", fmt(groups.exceptions.sum())],
         ):
             cell.metric(name, val)
@@ -382,7 +388,7 @@ def inspect_day(
             )
         st.markdown("**Bus, route, run and trip breakdown**")
         st.caption(
-            "Select a trip to narrow the transactions. A negative gap means more GDS events than GFL riders. Times show the first and last selected events."
+            "Select a trip to narrow the transactions. A negative gap means more GDS riders than GFL riders. Times show the first and last selected riders."
         )
         focus = st.toggle(
             "Only groups with differences", value=False, key=sub + "_gaps"
@@ -411,7 +417,7 @@ def inspect_day(
         st.markdown("**Transactions for this selection**")
         modes = {
             "Exceptions": "status<>'Matched'",
-            "All events": "true",
+            "All rider records": "true",
             "GDS only": "src='GDS'",
             "GFL only": "src='GFL'",
         }
@@ -430,11 +436,11 @@ def inspect_day(
             key=key,
         )
         events = df(
-            f"""select src,ts,garage,bus,box,route,run,trip,fare,product,kind,riders as units,
+            f"""select src,ts,garage,bus,box,route,run,trip,fare,product,kind,riders,basis,
             status,gap_hint,gfl_day,gds_day from results where {condition} and {modes[mode]} order by ts,bus,src,seq"""
         )
         st.caption(
-            f"{len(events):,} rows · GFL units are riders. GDS units are candidate events. Downloads omit card data, driver identifiers and coordinates."
+            f"{len(events):,} rows · Only positive rider quantities are included. Downloads omit card data, driver identifiers and coordinates."
         )
         if not events.empty:
             st.dataframe(
@@ -535,7 +541,7 @@ if page in ("Overview", "Ridership configuration"):
     if page == "Overview":
         st.subheader("Reported ridership")
         st.caption(
-            "Source totals include all uploaded dates and locations. Fare exclusions and event filters never change these figures."
+            "Source totals include all uploaded dates and locations. Fare exclusions and rider filters never change these figures."
         )
         c1, c2 = st.columns(2)
         c1.metric("GFL · all uploaded riders", fmt(r.total_gfl))
@@ -566,7 +572,7 @@ if page in ("Overview", "Ridership configuration"):
             st.stop()
         if not r.summaries[0].confirmed:
             st.info(
-                "RouteSum provides whole-day or period totals. Confirm complete calendar days in Source reports and comparison settings and reconcile again to compare totals. Event investigation uses only overlapping observed times."
+                "RouteSum provides whole-day or period totals. Confirm complete calendar days in Source reports and comparison settings and reconcile again to compare totals. The investigation uses only overlapping observed times."
             )
             overview_charts()
             st.stop()
@@ -582,6 +588,31 @@ if page in ("Overview", "Ridership configuration"):
         st.caption(
             "Only comparable files contribute. Unknown locations are excluded. Route differences can include assignment changes. A missing route row is treated as zero in that report."
         )
+        detail_totals = (
+            df("select " + RIDER_AGG + " from results where covered").fillna(0).iloc[0]
+        )
+        dx, dy, dz = map(int, detail_totals)
+        if (
+            r.estimated["GDS"]
+            and all(s.usable == s.dates and s.confirmed for s in r.summaries)
+            and x >= dx
+            and y >= dy
+        ):
+            st.write("**How much can be traced to individual records?**")
+            st.caption(
+                "The detail subset leaves out unmatched control totals, unverified TTPs and accounted-for fares. Differences in the remainder cannot be assigned to buses from these records."
+            )
+            table(
+                pd.DataFrame(
+                    [
+                        ["Supported detail", dx, dy, dz],
+                        ["Outside detail", x - dx, y - dy, z - dz],
+                        ["Reported total", x, y, z],
+                    ],
+                    columns=["Scope", "GFL riders", "GDS riders", "Difference"],
+                ),
+                "Ridership coverage",
+            )
         if r.unknown:
             st.warning(
                 f"{r.unknown:,} source rows have unresolved locations. Review Coverage before interpreting the difference."
@@ -646,17 +677,17 @@ if page in ("Overview", "Ridership configuration"):
                 "Enabled means counts agree on each route. Disabled means uses but no reported riders. Inconsistent means some counts differ. No uses means unknown."
             )
             mask = cfg.Fare.str.startswith("TTP ")
-            table(cfg[~mask], f"Key evidence {i+1}")
+            table(cfg[~mask].drop(columns=["Uses"]), f"Key evidence {i+1}")
             if not x.key_routes.empty:
                 with st.expander("Review key counts by route"):
-                    table(x.key_routes, f"Key routes {i+1}")
+                    table(x.key_routes.drop(columns=["Uses"]), f"Key routes {i+1}")
             st.markdown("**TTP evidence**")
             if x.key_total is not None and x.ttp_total is not None:
                 st.write(
-                    f"{x.total:,} riders − {x.key_total:,} key and preset riders = {x.total-x.key_total:,} riders to explain across {x.ttp_total:,} TTP uses."
+                    f"{x.total:,} riders − {x.key_total:,} key and preset riders = {x.total-x.key_total:,} remaining riders. Individual TTP rider quantities require confirmation."
                 )
             st.caption(
-                "The model tests one or zero riders per use for each TTP across routes. It assumes consistent settings and no other sources. Ties stay unknown. Inferences never replace RouteSum or remove events."
+                "The model tests one or zero riders per use for each TTP across routes. It assumes consistent settings and no other sources. Ties stay unknown. Model output is advisory only."
             )
             if x.fit:
                 error, solutions, n = x.fit
@@ -667,12 +698,43 @@ if page in ("Overview", "Ridership configuration"):
                     )
                 else:
                     st.info(message + " Exact fit under the model assumptions.")
-            table(
-                cfg[mask]
-                .drop(columns=["Legacy riders"])
-                .sort_values("Uses", ascending=False),
-                f"TTP evidence {i+1}",
-            )
+            if r.estimated["GDS"]:
+                options = cfg[
+                    mask & cfg.Uses.fillna(0).gt(0) & cfg.Fare.isin(x.labels)
+                ][["Fare", "Description", "Legacy evidence"]].reset_index(drop=True)
+                if len(options):
+                    st.write("**Verify one-rider TTPs**")
+                    st.caption(
+                        "Check only TTPs you have verified in Legacy to count exactly one rider per use for this entire report. Nothing is selected from a model prediction. Uncheck and apply to undo."
+                    )
+                    options.insert(
+                        0, "Verified", options.Fare.isin(r.verified.get(i, set()))
+                    )
+                    with st.form(f"verify_{i}", enter_to_submit=False):
+                        submit = st.form_submit_button(
+                            "Apply verified TTPs", type="primary"
+                        )
+                        chosen = st.data_editor(
+                            options,
+                            hide_index=True,
+                            width="stretch",
+                            disabled=["Fare", "Description", "Legacy evidence"],
+                            key=f"verified_{i}_{state.editor_revision}",
+                        )
+                    if submit:
+                        try:
+                            with st.spinner("Updating rider comparisons"):
+                                r.verify_fares(
+                                    {
+                                        **r.verified,
+                                        i: set(chosen.loc[chosen.Verified, "Fare"]),
+                                    }
+                                )
+                            state.pop("export", None)
+                            state.editor_revision += 1
+                            st.rerun()
+                        except ValueError as err:
+                            st.error(str(err))
             if x.fit and x.fit[0] and x.fit[1] == 1:
                 st.caption(
                     "Unexplained equals reported riders minus the model prediction, including key riders."
@@ -682,8 +744,157 @@ if page in ("Overview", "Ridership configuration"):
                     f"Model discrepancies {i+1}",
                 )
     st.stop()
+if page == "Keys & TTPs":
+    st.subheader("Ridership by fare")
+    st.caption(
+        "Full-period GDS keys use reported RouteSum riders. Partial periods use supported detail only. TTPs without confirmed rider quantities stay blank. Use Ridership configuration to verify TTPs."
+    )
+    for i, summary in enumerate(r.summaries):
+        st.caption(f"Report {i+1} · {summary.name}")
+    fares = fare_report(r)
+    if fares.empty:
+        st.warning("No validated fare breakdown. Use the reported totals in Overview.")
+        st.stop()
+    if (fares.Basis == "Shared subset").any():
+        st.info(DETAIL_NOTE)
+    visible = fares[fares.Difference.notna() & ~fares.Fare.isin(r.excluded)]
+    if len(visible):
+        x, y = int(visible["GFL riders"].sum()), int(visible["GDS riders"].sum())
+        st.write("**Comparable fares only**")
+        for cell, title, value in zip(
+            st.columns(3),
+            ["GFL riders", "GDS riders", "Remaining rider difference"],
+            [fmt(x), fmt(y), f"{x-y:+,}"],
+        ):
+            cell.metric(title, value)
+    else:
+        st.info(
+            "No comparable fares left. Check full period coverage, confirmed TTPs and exclusions."
+        )
+    missing = fares[fares.Difference.isna()]
+    st.caption(
+        f"{len(missing)} fare rows have no comparable quantity. They are omitted on both sides of this subtotal. Overview retains all reported riders."
+    )
+    editor = fares[fares.Difference.notna()].copy().reset_index(drop=True)
+    if not editor.empty:
+        st.write(
+            "Mark a fare as accounted for to omit it from this subtotal and all rider investigations in this session. Restore all reverses these exclusions."
+        )
+        choices = editor.Fare.unique().tolist()
+        if len(choices) == len(editor):
+            editor.insert(0, "Accounted for", editor.Fare.isin(r.excluded))
+            with st.form("fare_choices", enter_to_submit=False):
+                submitted = st.form_submit_button(
+                    "Reanalyze", type="primary", width="stretch"
+                )
+                updated = st.data_editor(
+                    editor,
+                    hide_index=True,
+                    width="stretch",
+                    key="accounted_" + str(state.get("editor_revision", 0)),
+                    disabled=list(fares.columns),
+                    column_config={
+                        "Accounted for": st.column_config.CheckboxColumn(
+                            "Accounted for", width=130
+                        )
+                    },
+                )
+            if submitted:
+                apply_fares(
+                    (r.excluded - set(choices))
+                    | set(updated.loc[updated["Accounted for"], "Fare"])
+                )
+        else:
+            with st.form("multi_choices"):
+                selections = st.multiselect(
+                    "Accounted for across all reports",
+                    choices,
+                    default=sorted(set(choices) & r.excluded),
+                )
+                if st.form_submit_button("Reanalyze"):
+                    apply_fares((r.excluded - set(choices)) | set(selections))
+            table(editor)
+        st.download_button(
+            "Download remaining fare differences",
+            safe(visible),
+            "Fare_differences.csv",
+            "text/csv",
+            on_click="ignore",
+        )
+    if len(missing):
+        with st.expander(
+            "Fares awaiting confirmation or complete coverage",
+            expanded=not len(visible),
+        ):
+            table(missing, "Unresolved fares")
+    if not len(visible):
+        st.stop()
+    st.subheader("Fare drill-down")
+    fare = st.selectbox("Investigate fare", visible.Fare.unique().tolist())
+    for i, s in enumerate(r.summaries):
+        if i + 1 not in visible.loc[visible.Fare == fare, "Report"].tolist():
+            continue
+        if s.confirmed and s.usable == s.dates and fare in s.key_riders:
+            legacy = s.key_riders[fare]
+            gfl = dict(
+                r.db.execute(
+                    "select route,sum(riders) from mapped where src='GFL' and "
+                    + s.predicate
+                    + " and fare=? group by route",
+                    [fare],
+                ).fetchall()
+            )
+            routes = pd.DataFrame(
+                [
+                    (
+                        k,
+                        gfl.get(k, 0),
+                        legacy.get(k, 0),
+                        gfl.get(k, 0) - legacy.get(k, 0),
+                    )
+                    for k in sorted(set(gfl) | set(legacy))
+                    if gfl.get(k, 0) or legacy.get(k, 0)
+                ],
+                columns=["Route", "GFL riders", "GDS riders", "Difference"],
+            )
+            st.write(f"**Report {i+1} · Reported key riders by route**")
+            table(
+                routes.sort_values(
+                    "Difference", key=lambda v: v.abs(), ascending=False
+                ),
+                f"Reported key routes {i+1}",
+            )
+    dim = st.selectbox(
+        "Break down supported rider records by",
+        ["service_day", "garage", "bus", "route", "run", "trip"],
+    )
+    st.caption(
+        DETAIL_NOTE if r.estimated["GDS"] else "Both reports provide rider quantities."
+    )
+    table(
+        df(
+            f"select {dim},{RIDER_AGG} from results where covered and fare=? group by all order by abs(difference) desc",
+            [fare],
+        ),
+        "Supported fare riders",
+    )
+    st.stop()
 if page == "Coverage":
     st.subheader("Source coverage")
+    st.caption(
+        "Raw file rows and times below are import diagnostics only. They are never treated as riders."
+    )
+    if r.estimated["GDS"]:
+        st.write("**Allocation check**")
+        st.caption(DETAIL_NOTE)
+        table(
+            df(
+                """select report_id+1 as report,fare_id as fare,route_key as route,day_key as day,qty as expected_riders,
+            case when exists(select 1 from allocated a where a.report_id=e.report_id and a.fare_id=e.fare_id and a.route_key=e.route_key and a.day_key=e.day_key) then 'Supported' else 'Withheld' end as allocation from evidence e order by allocation desc,report,fare,route"""
+            ),
+            "Rider allocation",
+        )
+
     st.write(
         "Start here if data appears missing. Compare the dates, garages and hours in each file and see which events fell outside the shared windows."
     )
@@ -691,9 +902,11 @@ if page == "Coverage":
         "Coverage uses all dated input rows before fare selection. Intervals describe observed activity. A gap alone cannot prove a system outage."
     )
     table(
-        pd.DataFrame(r.info).assign(File=[f.name for f in gfl + gds])
+        pd.DataFrame(r.info)
+        .drop(columns=["Selected"])
+        .assign(File=[f.name for f in gfl + gds])
         if len(r.info) == len(gfl + gds)
-        else pd.DataFrame(r.info)
+        else pd.DataFrame(r.info).drop(columns=["Selected"])
     )
     table(
         df(
@@ -709,27 +922,27 @@ if page == "Coverage":
     table(df("from spans order by file_no,garage,service_day"), "Source intervals")
     st.write("Shared time windows before RouteSum filters")
     table(windows, "Shared intervals")
-    st.write("Events outside RouteSum or shared time windows")
+    st.write("Rider records outside shared windows")
     table(
         df(
-            """select src,garage,service_day,bus,min(ts) first_event,max(ts) last_event,count(*) events,
+            """select src,garage,service_day,bus,min(ts) first_event,max(ts) last_event,sum(riders)::bigint riders,
     string_agg(distinct route,', ' order by route) routes,string_agg(distinct run,', ' order by run) runs
     from results where not covered group by all order by service_day,garage,bus"""
         ),
         "Outside scope",
     )
-    st.write("Transaction rules")
+    st.write("Rider detail included by source and basis")
     table(
         df(
-            "select src,kind,eligible,count(*) events from mapped group by all order by src,events desc"
+            "select src,basis,sum(riders)::bigint as riders from results where covered group by all order by src,riders desc"
         ),
-        "Event selection",
+        "Rider sources",
     )
     st.stop()
 if page == "Date shifts":
     st.subheader("Possible GDS posting delays")
     st.caption(
-        "Scans all uploaded dates, including excluded periods. At least three distinct clock times must agree for the same garage, bus and date pair. Each event also needs the same route and fare. Positive offsets mean GDS recorded a later date. Scheduled repeats can coincide."
+        "Scans supported rider records across the available dates. Withheld fare groups cannot be checked for date shifts. At least three distinct clock times must agree for the same garage, bus and date pair. Each event also needs the same route and fare. Positive offsets mean GDS recorded a later date. Scheduled repeats can coincide."
     )
     table(
         df(
@@ -750,9 +963,9 @@ with st.sidebar:
             official = sum(int(x.Difference.sum()) for x in comparisons)
             st.metric("Reported rider gap", f"{official:+,}")
             st.caption(
-                "Full comparable scope. Event filters and exclusions below apply only to investigation."
+                "Full comparable scope. Rider filters and exclusions below apply only to investigation."
             )
-    st.subheader("Event filters")
+    st.subheader("Rider filters")
     st.caption(
         "Filters apply to both sources independently. Coverage and Date shifts ignore sidebar filters. Source intervals always retain original coverage."
     )
@@ -794,151 +1007,31 @@ if r.excluded:
         tot = tot.fillna(0)
 if pd.isna(tot.iloc[0]):
     st.info(
-        "No selected transactions in the shared window. Check Coverage or clear filters."
+        "No supported rider records in this selection. Check Coverage and verified TTPs. Missing detail does not imply zero riders."
     )
     st.stop()
-st.subheader("Transaction investigation")
+st.subheader(
+    "Ridership investigation · supported subset"
+    if r.estimated["GDS"]
+    else "Ridership investigation"
+)
 st.caption(
-    "Shared time windows and RouteSum location, date and route rules apply. These GDS events include fares that may count zero riders."
+    DETAIL_NOTE if r.estimated["GDS"] else "Both sources supply rider quantities."
 )
 x, y, z = map(int, tot)
 for cell, title, num in zip(
     st.columns(4),
     [
-        "GFL " + ("events" if r.estimated["GFL"] else "riders"),
-        "GDS " + ("events" if r.estimated["GDS"] else "riders"),
-        "Remaining event gap" if r.excluded else "Event gap",
+        "GFL riders",
+        "GDS riders",
+        "Remaining rider gap" if r.excluded else "Rider gap",
         "Variance",
     ],
-    [fmt(x), fmt(y), f"{z:+,}", f"{z/y:+.2%}" if y else "—"],
+    [fmt(x), fmt(y), f"{z:+,}", f"{z/y:+.4%}" if y else "—"],
 ):
     cell.metric(title, num)
-if any(r.estimated.values()):
-    st.caption(
-        "Detail counts are candidate boarding events. The difference is provisional. GDS Transaction Detail does not specify whether each fare counted as ridership."
-    )
-if page == "Keys & TTPs":
-    st.subheader("Fare activity differences")
-    if r.summaries:
-        disabled = set.intersection(
-            *[
-                set(x.config.loc[x.config["Legacy evidence"] == "Disabled", "Fare"])
-                for x in r.summaries
-            ]
-        )
-        observed = set(
-            df(
-                "select distinct fare from baseline where covered and src='GFL' and riders>0"
-            ).fare
-        )
-        legacy = set(
-            df("select distinct fare from baseline where covered and src='GDS'").fare
-        )
-        suggestions = (disabled & legacy) - observed - r.excluded
-        if suggestions:
-            st.caption(
-                "Zero Legacy riders in every RouteSum and no GFL riders in shared event windows: "
-                + ", ".join(sorted(suggestions))
-            )
-            if st.button("Account for these zero-rider keys and reanalyze"):
-                apply_fares(r.excluded | suggestions)
-
-    st.write(
-        "Check **Accounted for**, then select **Reanalyze**. Reported ridership is unchanged. This removes every transaction for each checked fare from both systems across all dates and garages. Uncheck a fare to restore it."
-    )
-
-    st.caption(
-        "A one-sided fare can indicate a disabled ridership setting, a code mapping issue or missing data. Verify the fare configuration before attributing a cause."
-    )
-    fares = df(
-        f"""with counts as (select fare,{agg},count(distinct bus) buses,count(distinct service_day) active_days,
-     countif(status='Possible fare mismatch') possible_recodes from scope group by all)
-     select *,case when GFL=0 and GDS>0 then 'Check GFL setting / mapping'
-     when GDS=0 and GFL>0 then 'Check GDS setting / mapping'
-     when difference<>0 then 'Review' else 'Balanced' end finding from counts order by abs(difference) desc,fare"""
-    )
-    evidence = {}
-    for summary in r.summaries:
-        for fare, status in zip(summary.config.Fare, summary.config["Legacy evidence"]):
-            evidence.setdefault(fare, set()).add(status)
-    fares.insert(
-        1,
-        "RouteSum evidence",
-        fares.fare.map(lambda x: " / ".join(sorted(evidence.get(x, {"Unknown"})))),
-    )
-    fares.loc[fares["RouteSum evidence"] == "Disabled", "finding"] = (
-        "GFL activity needs review"
-    )
-    fares.loc[
-        (fares["RouteSum evidence"] == "Disabled") & (fares.GFL == 0), "finding"
-    ] = "No GFL activity here · zero Legacy riders"
-    editor = fares.copy()
-    if r.excluded:
-        previous = df(
-            f"""select fare,{agg},count(distinct bus) buses,count(distinct service_day) active_days,
-         0 possible_recodes,'Accounted for' finding from baseline where {where}
-         and fare in ({','.join(quote(x) for x in sorted(r.excluded))}) group by all order by fare"""
-        )
-        previous["RouteSum evidence"] = previous.fare.map(
-            lambda x: " / ".join(sorted(evidence.get(x, {"Unknown"})))
-        )
-        editor = pd.concat([editor, previous], ignore_index=True)
-    editor.insert(0, "Accounted for", editor.fare.isin(r.excluded))
-    with st.form("fare_choices", enter_to_submit=False):
-        submitted = st.form_submit_button("Reanalyze", type="primary", width="stretch")
-        changes = st.data_editor(
-            editor,
-            key="accounted_" + str(state.get("editor_revision", 0)),
-            hide_index=True,
-            width="stretch",
-            height=min(700, 40 + 35 * len(editor)),
-            column_config={
-                "Accounted for": st.column_config.CheckboxColumn(
-                    "Accounted for", width=125
-                ),
-                "fare": "Key / TTP",
-                "GDS": "GDS events",
-                "GFL": "GFL riders",
-                "difference": "Difference",
-                "active_days": "Days",
-                "buses": "Buses",
-                "finding": "Finding",
-                "possible_recodes": "Possible recodes",
-            },
-            disabled=list(fares.columns),
-        )
-    if submitted:
-        selected = set(changes.loc[changes["Accounted for"], "fare"])
-        apply_fares((r.excluded - set(editor.fare)) | selected)
-    if fares.empty:
-        st.info(
-            "All fares in this selection have been accounted for. Uncheck rows above or restore all."
-        )
-        st.stop()
-    st.download_button(
-        "Download remaining fare differences",
-        safe(fares),
-        "Fare_differences.csv",
-        "text/csv",
-        on_click="ignore",
-    )
-    chosen = st.selectbox("Investigate fare", fares.fare.tolist())
-    dim = st.selectbox(
-        "Break down by",
-        ["service_day", "garage", "bus", "route", "run", "trip", "product", "kind"],
-    )
-    table(
-        df(
-            f"select {dim},{agg} from scope where fare=? group by all order by abs(difference) desc",
-            [chosen],
-        ),
-        "Fare detail",
-    )
-    st.caption(
-        "Product names and transaction types can differ between systems. Use the sidebar fare filter to inspect individual events in Transactions."
-    )
-elif page == "Garage & bus gaps":
-    st.subheader("Garage and bus activity")
+if page == "Garage & bus gaps":
+    st.subheader("Garage and bus ridership")
     display = st.radio(
         "Group activity by",
         ["Bus and day", "Day"],
@@ -967,14 +1060,14 @@ elif page == "Garage & bus gaps":
     )
     table(
         df(
-            """select g.* from gaps g semi join (select distinct garage,service_day,bus,time_bucket(interval '30 minutes',ts) slot from scope) s
+            """select g.* exclude(events,units),g.units as riders from gaps g semi join (select distinct garage,service_day,bus,time_bucket(interval '30 minutes',ts) slot from scope) s
      using(garage,service_day,bus,slot) order by service_day,garage,bus,slot"""
         ),
         "Activity gaps",
     )
 elif page == "Transactions":
     st.write(
-        "Inspect individual events from both systems and export the rows that need investigation. Set the date or bus in the sidebar, or open a day directly in Garage & bus gaps."
+        "Inspect rider records from both systems and export the rows that need investigation. Set the date or bus in the sidebar, or open a day directly in Garage & bus gaps."
     )
     st.caption(
         "All exceptions includes one-sided bus windows and suspected shifts. Unexplained only focuses on remaining unmatched events, counts and possible fare mismatches."
@@ -982,18 +1075,13 @@ elif page == "Transactions":
     options = {
         "All exceptions": "status<>'Matched'",
         "Unexplained only": "status in ('Unmatched','Rider count differs','Possible fare mismatch')",
-        "All events": "true",
+        "All rider records": "true",
     }
     for s in df("select distinct status from scope order by status").status:
         options[s] = "status=" + quote(s)
     mode = st.selectbox("Show", list(options))
     sql = (
-        """select src,ts,garage,loc,inferred,bus,box,route,run,trip,fare,product,kind,riders,status,gap_hint,seq,gfl_day,gds_day,
-    if(src='GFL',"""
-        + quote("candidate" if r.estimated["GFL"] else "reported")
-        + ","
-        + quote("candidate" if r.estimated["GDS"] else "reported")
-        + ") basis from scope where "
+        "select src,ts,garage,loc,inferred,bus,box,route,run,trip,fare,product,kind,riders,status,gap_hint,seq,gfl_day,gds_day,basis from scope where "
         + options[mode]
     )
     n = df("select count(*) from (" + sql + ")").iat[0, 0]

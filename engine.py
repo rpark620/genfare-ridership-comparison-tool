@@ -3,6 +3,7 @@
 import csv, gzip, re, shutil, tempfile, zipfile
 from pathlib import Path
 import duckdb
+from rider_scope import rider_rows
 
 CODES = "114,115,116,118,119,143,192,193,194,212"
 
@@ -189,6 +190,11 @@ class Report:
                 if detail
                 else "true"
             )
+            amount = (
+                "NULL::bigint"
+                if detail
+                else "case when regexp_full_match(qty,'[0-9]+([.]0+)?') then try_cast(qty as bigint) end"
+            )
             q(f"""create or replace temp table parsed as
              with norm as (select *,{rawkey} ky,
               try_cast(case when upper(combined) like 'TTP%' then regexp_extract(combined,'[0-9]+') else t end as integer) tt,
@@ -198,11 +204,11 @@ class Report:
               when tt>0 and tt<>255 then 'TTP '||tt else 'Unclassified' end fare from norm)
              select '{s}' src,{n} file_no,ts,coalesce({garage},'') garage,loc,bus,box,route,run,
               case when upper(trip)='NOT SET' then '' else trip end trip,driver,product,kind,fare,
-              {('1' if detail else 'try_cast(qty as bigint)')} riders,
+              {amount} riders,
               ({accept}) eligible
              from tagged""")
             count, bad, used = q(
-                "select count(*),countif(ts is null or riders is null),countif(eligible) from parsed"
+                f"select count(*),countif(ts is null or ({not detail} and riders is null)),countif(eligible) from parsed"
             ).fetchone()
             if bad:
                 raise ValueError(
@@ -305,15 +311,61 @@ class Report:
         self.total_gfl = q("select sum(riders) from mapped where src='GFL'").fetchone()[
             0
         ]
-        predicate = " or ".join(x.predicate for x in summaries) or "true"
+        self.days = days
+        self.verified = {}
+        self._build_riders(self.verified, progress)
+        self.reanalyze([], progress)
+
+    def verify_fares(self, verified):
+        clean = {i: set(v) for i, v in verified.items()}
+        for i, values in clean.items():
+            if i not in range(len(self.summaries)) or not values <= {
+                f for f in self.summaries[i].labels if f.startswith("TTP ")
+            }:
+                raise ValueError("Unrecognized TTP")
+            s = self.summaries[i]
+            if values:
+                if s.key_total is None:
+                    raise ValueError(
+                        "RouteSum key riders are required to check this selection."
+                    )
+                remaining = {}
+                for (_, route), n in s.summary.items():
+                    remaining[route] = remaining.get(route, 0) + n
+                for k in s.key_riders.values():
+                    for route, n in k.items():
+                        remaining[route] = remaining.get(route, 0) - n
+                for (_, route, fare), n in s.usage.items():
+                    if fare in values:
+                        remaining[route] = remaining.get(route, 0) - n
+                if any(n < 0 for n in remaining.values()):
+                    raise ValueError(
+                        "The selected TTPs and reported key riders exceed RouteSum ridership on at least one route. Check the selection."
+                    )
+        q = self.db.execute
+        q("begin")
+        try:
+            self._build_riders(clean, lambda *args: None)
+            self._pairs(self.excluded)
+            self._diagnostics(lambda *args: None)
+            q("commit")
+        except Exception:
+            q("rollback")
+            raise
+        self.verified = clean
+
+    def _build_riders(self, verified, progress):
+        q = self.db.execute
+        rider_rows(self, verified)
+        predicate = " or ".join(x.predicate for x in self.summaries) or "true"
         progress(0.63, "Pairing same-second events without reusing transactions")
         q(
             f"""create table events as select m.*,w.lo is not null and coalesce(({predicate}),false) covered,
           row_number() over(partition by m.garage,m.bus,m.ts,m.fare,m.src order by m.route,m.run,m.trip,m.driver,m.product,m.riders,m.file_no) seq
-          from mapped m left join (select garage as wg,lo,hi from windows) w on m.garage=w.wg and m.ts between w.lo and w.hi where eligible"""
+          from rider_rows m left join (select garage as wg,lo,hi from windows) w on m.garage=w.wg and m.ts between w.lo and w.hi"""
         )
         q(
-            """create table baseline as select *, count(*) over w=2 and bus not in ('','0') paired,
+            """create or replace table baseline as select *, count(*) over w=2 and bus not in ('','0') paired,
         max(route) over w<>min(route) over w or max(run) over w<>min(run) over w or
         max(coalesce(nullif(trip,''),'0')) over w<>min(coalesce(nullif(trip,''),'0')) over w or
         max(driver) over w<>min(driver) over w assignment,
@@ -321,8 +373,6 @@ class Report:
         from events window w as (partition by garage,bus,ts,fare,seq)"""
         )
         q("drop table events")
-        self.days = days
-        self.reanalyze([], progress)
 
     def reanalyze(self, fares, progress=lambda *x: None):
         selection = frozenset(fares)
@@ -331,20 +381,22 @@ class Report:
         q = self.db.execute
         q("begin")
         try:
-            clause = (
-                " where fare not in ("
-                + ",".join(quote(v) for v in sorted(selection))
-                + ")"
-                if selection
-                else ""
-            )
-            q("create or replace temp view pairs as select * from baseline" + clause)
+            self._pairs(selection)
             self._diagnostics(progress)
             q("commit")
         except Exception:
             q("rollback")
             raise
         self.excluded = selection
+
+    def _pairs(self, selection):
+        q = self.db.execute
+        clause = (
+            " where fare not in (" + ",".join(quote(v) for v in sorted(selection)) + ")"
+            if selection
+            else ""
+        )
+        q("create or replace temp view pairs as select * from baseline" + clause)
 
     def _diagnostics(self, progress):
         q = self.db.execute

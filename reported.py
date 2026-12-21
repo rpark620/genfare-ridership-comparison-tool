@@ -189,6 +189,8 @@ class Summary:
             }
         self.labels = {}
 
+        self.usage = Counter()
+
         def matrix(title, ttp=False):
             head, records = section(title)
             if "Route" not in head:
@@ -209,6 +211,7 @@ class Summary:
                     continue
                 cols[j] = fare
                 self.labels[fare] = label
+            activity = Counter()
             v = {fare: Counter() for fare in cols.values()}
             totals = None
             for x in records:
@@ -224,7 +227,15 @@ class Summary:
                     continue
                 route = str(int(x[idx + shift]))
                 for j, f in cols.items():
-                    v[f][route] += number(x[j + shift])
+                    qty = number(x[j + shift])
+                    v[f][route] += qty
+                    if qty and title != "Preset and Key Count with Riderships by Route":
+                        date = (
+                            str(day(x[head.index("Date") + shift]))
+                            if "Date" in head
+                            else ""
+                        )
+                        activity[date, route, f] += qty
             if totals is None or any(
                 sum(v[f].values()) != number(totals[j]) for j, f in cols.items()
             ):
@@ -232,11 +243,14 @@ class Summary:
                     title + " failed the printed total check. Inference withheld."
                 )
                 return {}
+            self.usage.update(activity)
             return v
 
         presses = matrix("Key Count By Route")
         riders = matrix("Preset and Key Count with Riderships by Route")
         ttps = matrix("Token, Ticket, and Pass Count", True)
+        self.key_uses = presses
+        self.key_riders = riders
         self.config = []
         self.fit = None
         self.residuals = pd.DataFrame()
