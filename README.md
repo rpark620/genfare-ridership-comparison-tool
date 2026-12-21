@@ -1,78 +1,35 @@
-# Genfare Ridership Reconciler V4.6
+# Genfare Ridership Reconciler 5.0
 
-Ridership-only Legacy vs GenfareLink reconciliation for Railway/Streamlit.
+## Run or deploy
 
-## What changed in V4.6
+Unzip into a clean working directory. For Railway, put the contents at the repository root including Dockerfile, railway.toml and .streamlit/config.toml. The Dockerfile starts Streamlit on the provided PORT. The health check is /_stcore/health. Keep the old commit available for rollback and validate the totals before switching users. No external database or API key is needed.
 
-V4.6 makes the difference between **missing riders** and **assignment-only differences** much clearer.
+For local use with Python 3.12 run these commands from the extracted directory.
 
-- A day drill-down now starts with **What is actually different**.
-- It separately shows:
-  - riders missing from GFL;
-  - extra riders in GFL;
-  - the net systemwide count difference;
-  - riders that exist in both systems but have a different route/run/trip/driver assignment.
-- True count issues are summarized by **fare category** and by **bus**.
-- The transaction matcher now labels every row as **Missing from GFL**, **Extra in GFL**, or **Assignment difference**.
-- Assignment differences also say whether the **route, run, trip, or driver** differs.
-- Location tables are explicitly labeled as location differences so a route deficit is not mistaken for a systemwide missing rider.
-- The old equal-and-opposite view is now **Aggregate offsets (unconfirmed)**.
-- Aggregate route offsets are paired only inside the **same bus**. A deficit on Bus 327 will no longer be paired with a surplus on Bus 335 and presented as one likely move.
-- Aggregate run offsets are paired inside the same route + bus; aggregate bus offsets are paired inside the same route + run.
-- Exact date + timestamp + bus + fare-category transaction matching remains the confirmation layer.
-
-Example interpretation:
-
-```text
-Missing from GFL: 8
-Extra in GFL: 0
-Net GFL - Legacy: -8
-Same riders, different assignment: 39
+```sh
+python -m pip install -r requirements.txt
+python -m unittest -v
+python -m streamlit run app.py
 ```
 
-The first three numbers affect systemwide ridership. The assignment number does not.
+Use a private deployment with access control. There is no built-in sign-in. Uploaded files reach the server. Allow temporary disk for input copies, the per-session DuckDB database and spill files. DuckDB is configured for two threads and a 768 MB buffer limit per analysis. Process memory can exceed that limit, especially for uploads, CSV downloads or concurrent sessions. Clear analysis releases the database. Remove the uploaded files or close the session to release the original uploads.
 
-## Supported reports
+## First run
 
-Required:
+1. Select reports for one agency in the same local time zone. Use the GFL Ridership tab for actual rider quantities. GFL Transaction Details supports an event comparison when there is no Ridership column. Avoid mixing these two formats in the same batch.
+2. Add the corresponding GDS Transaction Detail files, including separate garages if needed. Run and Block are accepted. For shorter transfers, compress each system's CSVs separately into ZIP archives before uploading. CSV, TXT and gzip are also accepted. Supply optional RouteSum files separately.
+3. Review garage aliases and candidate fare rules. Confirm full-day coverage only if both exports genuinely cover the whole day. Click Reconcile reports.
+4. Start with Coverage. Confirm garage assignments, selected events, time windows and exclusions. Use the sidebar to narrow the comparison by date, daily clock range, garage, bus, route, run or fare.
+5. Investigate one-sided fares under Keys & TTPs. Check bus activity and Date shifts before treating an unmatched event as lost. Transactions offers a preview and full CSV download. All exceptions includes suspected dates and bus gaps within scope. Unexplained only focuses on isolated unmatched events, possible fare mismatches and quantity differences. Use Date shifts for evidence outside shared windows.
 
-1. **Genfare Link Raw Data** *(Ridership tab)* — CSV
-2. **GDS Legacy Event Summary Data** *(Event Report > RouteSum Report)* — PDF, CSV, or TXT
+## Reading the numbers
 
-Strongly recommended:
-
-3. **GDS Legacy Transaction Detail** *(Transaction Report > Transaction Detail Report)* — CSV
-
-GDS EventSum TXT exports are supported, including labeled route, Key, Key-ridership, and TTP sections.
-
-Revenue is intentionally excluded.
-
-## Investigation flow
-
-1. Overall Legacy vs GFL ridership.
-2. Day cards across the page; more than six dates use a horizontal date strip.
-3. Open one day to see the actual missing/extra vs assignment-only summary.
-4. Compare Keys/TTPs/Presets.
-5. Inspect route/run/bus location differences.
-6. Review aggregate offsets as **unconfirmed clues only**.
-7. Use exact transaction matching to confirm true missing/extra riders or assignment differences.
-
-## Large-file design
-
-DuckDB performs the main CSV scans and aggregations. Transaction matching performs a targeted second scan only for discrepant day/category pairs, so raw files do not need to be fully loaded into pandas.
-
-## Railway deployment
-
-The project includes `Dockerfile` and `railway.toml`.
-
-```bash
-git add .
-git commit -m "Clarify missing vs assignment differences V4.6"
-git push
-```
-
-If Railway is linked to the GitHub repository, it should redeploy automatically.
-
-## External AI review
-
-No AI agent runs inside the app. V4.6 exports JSON evidence and a review prompt. The deterministic comparison remains the source of truth for arithmetic, and the AI instructions explicitly distinguish true count issues from assignment-only differences.
+- The difference is always GFL minus GDS, with GDS as the percentage denominator. There are no adjusted totals or automated corrections.
+- GFL Ridership is summed as exported. Each selected detail event is a candidate boarding worth one unit. The GDS selection defaults to 114, 115, 116, 118, 119, 143, 192, 193, 194 and 212. Transfer issuance, card issuance and dump keys are excluded by default. Confirm these rules with the agency, particularly short fares, transfers, mobile events, paired events and keys that do not increment ridership. The defaults cannot reproduce every fare structure. GFL detail key numbers 10–14 map to *, A–D and larger numbers fall back to Product TTP. Inspect Unclassified before drawing conclusions.
+- RouteSum is a separate reported reference. The dated version is limited to shared dates within the selected date range. Its daily counts may cover different garages or hours. Undated reports are labeled Entire file. No RouteSum values are prorated or used to infer individual boardings.
+- Missing locations are assigned only when the bus has a unique known garage overall or on that day. Ambiguous rows use Unknown. VIA_GC1 maps to 1 automatically. Use the mapping box to override names. Missing days or garages remain visible in Coverage.
+- Each file contributes an observed first-to-last time interval per garage and calendar day, before event filtering. Overlapping intervals are merged and only the intersection between systems is compared. Internal gaps remain investigable. Silence at an edge is indistinguishable from a partial export without explicit coverage. Use confirmed full days only when appropriate. Time filters are inclusive through the selected minute. Coverage and Date shifts ignore sidebar filters.
+- Overlapping files retain the maximum multiplicity of identical normalized events in any one file. Repeated swipes within one export are preserved. Without a universal transaction ID two distinct identical-looking rows split across files can collide.
+- Pairing uses garage, bus, exact timestamp and fare with a sequence number for repeated events. Assignment changes are flagged separately. A unique residual pair at one bus and second can indicate a fare mismatch. Assignment fields on simultaneous identical fares can be ambiguous. The 30-minute gap view identifies one-sided candidate activity. It cannot prove equipment failure.
+- Date shifts scan unmatched events even outside the intersection. The same garage, bus, route, fare, sequence and clock time must align on different dates within the configured offset, with a unique partner in each direction and at least three distinct matching times per bus and date pair. A positive offset means GDS is later. The default is seven days. Routine repeats can cause false positives. Sparse events, unknown fares, clock drift or dates missing from the uploads can hide real shifts. Export a wider interval around a suspected outage.
+- The investigation CSV omits card identifiers, track data, driver identifiers and GPS. It still contains operational details. Follow agency data-sharing rules before using a third-party AI service. No data is sent to AI automatically.
