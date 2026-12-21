@@ -1,4 +1,12 @@
-# Genfare Ridership Reconciler 5.0
+# Genfare Ridership Reconciler 5.1
+
+## New in 5.1
+
+Garage names are matched automatically to unpaired GDS locations using the same timestamp, bus, route and farebox. Each signature counts once. A mapping requires at least 10 unique signatures and five clock timestamps, with at least 95% agreement in both directions. Ambiguous locations remain separate. Check the mapping summary and use a manual override when necessary.
+
+In Keys & TTPs, check Accounted for beside each known fare and click Reanalyze above the grid before switching tabs. The analysis excludes that entire fare from both sources for all garages and dates, even when sidebar filters are active. The original difference stays visible. Checked rows move to the bottom with their original totals. Uncheck and reanalyze to bring one back or choose Restore all. A new upload or reconciliation clears selections.
+
+Reanalysis reuses existing matches and recalculates gap windows, date-shift evidence, fare mismatches, comparisons and exports. Coverage intervals, source counts and RouteSum references remain original. An exclusion records an investigation decision. It does not verify any fare configuration or change a source file.
 
 ## Run or deploy
 

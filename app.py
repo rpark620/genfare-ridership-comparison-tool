@@ -18,7 +18,7 @@ h1{letter-spacing:-.035em} h3{letter-spacing:-.015em}
     unsafe_allow_html=True,
 )
 st.caption(
-    "GENFARE   /   IMPLEMENTATION ENGINEERING                                   •   V5.0"
+    "GENFARE   /   IMPLEMENTATION ENGINEERING                                   •   V5.1"
 )
 st.title("Ridership reconciliation")
 state = st.session_state
@@ -31,6 +31,7 @@ def reset():
         if k.startswith("view_"):
             del state[k]
     state.pop("export", None)
+    state["editor_revision"] = state.get("editor_revision", 0) + 1
 
 
 with st.expander(
@@ -55,10 +56,12 @@ with st.expander(
     )
     with st.popover("Garage mapping and fare rules", width="stretch"):
         st.caption(
-            "Example: VIA_GC1 maps to 1 automatically. Manual mappings apply to both systems."
+            "Garage detection is automatic. Enter an override only if needed. Manual mappings apply to both systems."
         )
         aliases = st.text_area(
-            "Garage aliases, one per line", placeholder="North=1", on_change=reset
+            "Optional garage overrides, one per line",
+            placeholder="North=1",
+            on_change=reset,
         )
         codes = st.text_input(
             "GDS transaction codes counted as candidates", CODES, on_change=reset
@@ -194,6 +197,42 @@ st.caption(
 )
 for note in r.notes:
     st.warning(note)
+if r.auto_garages:
+    st.caption(
+        "Auto-matched garages  ·  "
+        + "   ·   ".join(
+            f"{a} → {b} ({n:,} matching records)" for a, b, n, _ in r.auto_garages
+        )
+    )
+if r.unresolved:
+    st.warning(
+        "Unmatched GFL locations: "
+        + ", ".join(r.unresolved)
+        + ". Check Coverage. If a location has another name in GDS, use Garage mapping and fare rules."
+    )
+
+
+def apply_fares(selection):
+    if selection != r.excluded:
+        try:
+            with st.spinner("Reanalyzing saved transactions…"):
+                r.reanalyze(selection)
+        except Exception:
+            st.error("Could not recompute. Your previous comparison is still active.")
+            st.stop()
+        state.pop("export", None)
+        state["editor_revision"] = state.get("editor_revision", 0) + 1
+        st.rerun()
+
+
+if r.excluded:
+    left, right = st.columns([4, 1])
+    left.info(
+        "Accounted for on both systems across this analysis  ·  "
+        + ", ".join(sorted(r.excluded))
+    )
+    if right.button("Restore all", width="stretch"):
+        apply_fares(set())
 windows = df("from windows order by service_day,garage,lo")
 flagged = int(df("select count(*) n from shifts").iat[0, 0])
 if flagged:
@@ -202,7 +241,7 @@ if flagged:
     )
 if windows.empty:
     st.warning(
-        "No shared garage and time range. Check Coverage and Date shifts for records outside the comparison."
+        "No common time window for the matched garages. Check Coverage for source dates and locations."
     )
 pages = [
     "Overview",
@@ -280,7 +319,7 @@ if windows.empty:
 with st.sidebar:
     st.subheader("Comparison filters")
     st.caption(
-        "Filters apply to both sources independently. Coverage and Date shifts always show the full upload."
+        "Filters apply to both sources independently. Coverage and Date shifts ignore sidebar filters. Source intervals always retain original coverage."
     )
     a, b = windows.service_day.min().date(), windows.service_day.max().date()
     dates = st.date_input("Date range", (a, b), a, b, key="view_dates")
@@ -294,7 +333,7 @@ with st.sidebar:
         st.stop()
     where = f"covered and service_day between '{dates[0]}' and '{dates[1]}' and ts::time between '{t1}' and '{t2:%H:%M}:59.999999'"
     for field in ["garage", "bus", "route", "run", "fare"]:
-        opt = df(f"select distinct {field} v from results where {where} order by v").v
+        opt = df(f"select distinct {field} v from baseline where {where} order by v").v
         value = choose("Run / block" if field == "run" else field.title(), opt)
         if value is not None:
             where += f" and {field}={quote(value)}"
@@ -310,6 +349,14 @@ r.db.execute(
 agg = """sum(if(src='GFL',riders,0))::bigint GFL,sum(if(src='GDS',riders,0))::bigint GDS,
  sum(if(src='GFL',riders,-riders))::bigint difference"""
 tot = df(f"select {agg} from scope").iloc[0]
+if r.excluded:
+    base = df(f"select {agg} from baseline where {where}").iloc[0]
+    if not pd.isna(base.iloc[0]):
+        bx, by, bz = map(int, base)
+        st.caption(
+            f"Before exclusions in this selection  ·  GFL {bx:,}  ·  GDS {by:,}  ·  Difference {bz:+,}"
+        )
+        tot = tot.fillna(0)
 if pd.isna(tot.iloc[0]):
     st.info(
         "No selected transactions in the shared window. Check Coverage or clear filters."
@@ -321,7 +368,7 @@ for cell, title, num in zip(
     [
         "GFL " + ("events" if r.estimated["GFL"] else "riders"),
         "GDS " + ("events" if r.estimated["GDS"] else "riders"),
-        "GFL − GDS",
+        "Remaining difference" if r.excluded else "GFL − GDS",
         "Variance",
     ],
     [fmt(x), fmt(y), f"{z:+,}", f"{z/y:+.2%}" if y else "—"],
@@ -375,6 +422,10 @@ if page == "Overview":
     )
 elif page == "Keys & TTPs":
     st.subheader("Fare differences")
+    st.write(
+        "Check **Accounted for**, then select **Reanalyze**. This removes every transaction for each checked fare from both systems across all dates and garages. Uncheck a fare to restore it."
+    )
+
     st.caption(
         "A one-sided fare can indicate a disabled ridership setting, a code mapping issue or missing data. Verify the fare configuration before attributing a cause."
     )
@@ -385,7 +436,51 @@ elif page == "Keys & TTPs":
      when GDS=0 and GFL>0 then 'Check GDS setting / mapping'
      when difference<>0 then 'Review' else 'Balanced' end finding from counts order by abs(difference) desc,fare"""
     )
-    table(fares, "Fare differences")
+    editor = fares.copy()
+    if r.excluded:
+        previous = df(
+            f"""select fare,{agg},count(distinct bus) buses,count(distinct service_day) active_days,
+         0 possible_recodes,'Accounted for' finding from baseline where {where}
+         and fare in ({','.join(quote(x) for x in sorted(r.excluded))}) group by all order by fare"""
+        )
+        editor = pd.concat([editor, previous], ignore_index=True)
+    editor.insert(0, "Accounted for", editor.fare.isin(r.excluded))
+    with st.form("fare_choices", enter_to_submit=False):
+        submitted = st.form_submit_button("Reanalyze", type="primary", width="stretch")
+        changes = st.data_editor(
+            editor,
+            key="accounted_" + str(state.get("editor_revision", 0)),
+            hide_index=True,
+            width="stretch",
+            height=min(700, 40 + 35 * len(editor)),
+            column_config={
+                "Accounted for": st.column_config.CheckboxColumn(
+                    "Accounted for", width=125
+                ),
+                "fare": "Key / TTP",
+                "difference": "Difference",
+                "active_days": "Days",
+                "buses": "Buses",
+                "finding": "Finding",
+                "possible_recodes": "Possible recodes",
+            },
+            disabled=list(fares.columns),
+        )
+    if submitted:
+        selected = set(changes.loc[changes["Accounted for"], "fare"])
+        apply_fares((r.excluded - set(editor.fare)) | selected)
+    if fares.empty:
+        st.info(
+            "All fares in this selection have been accounted for. Uncheck rows above or restore all."
+        )
+        st.stop()
+    st.download_button(
+        "Download remaining fare differences",
+        safe(fares),
+        "Fare_differences.csv",
+        "text/csv",
+        on_click="ignore",
+    )
     chosen = st.selectbox("Investigate fare", fares.fare.tolist())
     dim = st.selectbox(
         "Break down by",

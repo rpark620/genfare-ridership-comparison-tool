@@ -30,6 +30,26 @@ class EngineTests(unittest.TestCase):
     def n(self, sql):
         return self.r.db.execute(sql).fetchone()[0]
 
+    def test_auto_garage_and_restore(self):
+        events = [(7, f"08:00:{i:02}", 12, "North") for i in range(15)]
+        other = [(a, b, c, 1) for a, b, c, d in events]
+        self.r.build([self.files("g", events)], [self.files("d", other)])
+        self.assertEqual(self.r.auto_garages, [("NORTH", "1", 15, 1)])
+        self.r.reanalyze(["KEY 7"])
+        self.assertEqual(self.n("select count(*) from results"), 0)
+        self.assertEqual(self.n("select count(*) from baseline"), 30)
+        self.r.reanalyze([])
+        self.assertEqual(
+            self.n("select count(*) from results where status='Matched'"), 30
+        )
+
+    def test_ambiguous_garage(self):
+        events = [(7, f"08:00:{i:02}", 12, "North") for i in range(30)]
+        other = [(a, b, c, 1 + i % 2) for i, (a, b, c, d) in enumerate(events)]
+        self.r.build([self.files("g", events)], [self.files("d", other)])
+        self.assertFalse(self.r.auto_garages)
+        self.assertEqual(self.n("select count(*) from windows"), 0)
+
     def test_date_shift_outside(self):
         ev = [(7, f"10:00:0{i}", 8, 1) for i in range(4)]
         other = [(10, t, b, g) for d, t, b, g in ev]

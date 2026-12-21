@@ -153,12 +153,14 @@ class Report:
             raise ValueError("Select both source systems.")
         q = self.db.execute
         maps = []
+        locked = set()
         for line in aliases.splitlines():
             if not line.strip():
                 continue
             if "=" not in line:
                 raise ValueError("Enter one garage mapping per line, e.g. VIA_GC1=1.")
             a, b = line.upper().split("=", 1)
+            locked.add(b.strip())
             maps.append(f"when upper(loc)={quote(a.strip())} then {quote(b.strip())}")
         garage = (
             "case "
@@ -240,14 +242,51 @@ class Report:
             )
             q("drop table stage; drop table parsed")
         progress(0.51, "Checking overlapping files and garage assignments")
+        self.auto_garages = []
+        names = {
+            side: {
+                v[0]
+                for v in q(
+                    "select distinct garage from raw where src=? and garage<>''", [side]
+                ).fetchall()
+            }
+            for side in ("GFL", "GDS")
+        }
+        left, right = names["GFL"], names["GDS"]
+        if left - right and right - left:
+            # Count a repeated same-second signature once. Reject ambiguous locations on either side.
+            votes = q(
+                """with signatures as (
+              select ts,bus,route,box,min(garage) filter(src='GFL') gfl,min(garage) filter(src='GDS') gds
+              from raw where garage<>'' and bus not in ('','0','Not Set') and route<>''
+              group by ts,bus,route,box having count(distinct garage) filter(src='GFL')=1
+                and count(distinct garage) filter(src='GDS')=1),
+              votes as (select gfl,gds,count(*) n,count(distinct bus) buses,count(distinct ts) clocks from signatures group by all)
+              select *,n/sum(n) over(partition by gfl) p,n/sum(n) over(partition by gds) r from votes order by n desc"""
+            ).fetchall()
+            for a, b, n, buses, clocks, pct, rev in votes:
+                if a in right or b in left or a in locked or b in locked:
+                    continue
+                if n >= 10 and clocks >= 5 and min(pct, rev) >= 0.95:
+                    self.auto_garages.append((a, b, n, buses))
+        self.unresolved = sorted(left - right - {a for a, *_ in self.auto_garages})
+        rules = " ".join(
+            f"when garage={quote(a)} then {quote(b)}" for a, b, *_ in self.auto_garages
+        )
+        if rules:
+            q(
+                f"create view normalized as select * replace(case {rules} else garage end as garage) from raw"
+            )
+        else:
+            q("create view normalized as from raw")
         q(
             """create table premap as with lookup as (
-         select bus,min(garage) g from raw where garage<>'' and bus not in ('','0')
+         select bus,min(garage) g from normalized where garage<>'' and bus not in ('','0')
          group by bus having count(distinct garage)=1)
          select u.* exclude(garage),coalesce(nullif(garage,''),g,gd,'Unknown') garage,
           garage='' and coalesce(g,gd) is not null inferred,ts::date service_day
-         from raw u left join lookup using(bus)
-         left join (select bus,ts::date dt,min(garage) gd from raw where garage<>'' and bus not in ('','0')
+         from normalized u left join lookup using(bus)
+         left join (select bus,ts::date dt,min(garage) gd from normalized where garage<>'' and bus not in ('','0')
          group by bus,dt having count(distinct garage)=1) d on d.bus=u.bus and u.ts::date=d.dt"""
         )
         q(
@@ -266,7 +305,7 @@ class Report:
             "select (select count(*) from premap)-count(*) from unique_rows"
         ).fetchone()[0]
         q("create view mapped as from unique_rows")
-        q("drop table raw")
+        q("drop view normalized; drop table raw")
         self.unknown = q(
             "select count(*) from mapped where garage='Unknown'"
         ).fetchone()[0]
@@ -289,16 +328,45 @@ class Report:
           from mapped m left join windows w on m.garage=w.garage and m.ts between w.lo and w.hi where eligible"""
         )
         q(
-            """create table pairs as select *, count(*) over w=2 and bus not in ('','0') paired,
+            """create table baseline as select *, count(*) over w=2 and bus not in ('','0') paired,
         max(route) over w<>min(route) over w or max(run) over w<>min(run) over w or
         max(coalesce(nullif(trip,''),'0')) over w<>min(coalesce(nullif(trip,''),'0')) over w or
         max(driver) over w<>min(driver) over w assignment,
         max(riders) over w<>min(riders) over w qty_diff
         from events window w as (partition by garage,bus,ts,fare,seq)"""
         )
+        q("drop table events")
+        self.days = days
+        self.reanalyze([], progress)
+
+    def reanalyze(self, fares, progress=lambda *x: None):
+        selection = frozenset(fares)
+        if selection == getattr(self, "excluded", None):
+            return
+        q = self.db.execute
+        q("begin")
+        try:
+            clause = (
+                " where fare not in ("
+                + ",".join(quote(v) for v in sorted(selection))
+                + ")"
+                if selection
+                else ""
+            )
+            q("create or replace temp view pairs as select * from baseline" + clause)
+            self._diagnostics(progress)
+            q("commit")
+        except Exception:
+            q("rollback")
+            raise
+        self.excluded = selection
+
+    def _diagnostics(self, progress):
+        q = self.db.execute
+        days = self.days
         progress(0.79, "Checking for matching clock times on different GDS dates")
         q(
-            """create table shifts as with unmatched as (
+            """create or replace table shifts as with unmatched as (
           select garage,bus,route,fare,ts::time clocktime,service_day,src,seq from pairs
           where not paired and bus not in ('','0') and route<>'' and fare<>'Unclassified'),
         candidates as (select a.garage,a.bus,a.route,a.fare,a.seq,a.clocktime,a.service_day gfl_day,b.service_day gds_day
@@ -323,9 +391,9 @@ class Report:
          from pairs p left join possible v using(garage,bus,ts) left join marks m on p.garage=m.garage and p.bus=m.bus and p.route=m.route and p.fare=m.fare
          and p.seq=m.seq and p.ts::time=m.clocktime and p.service_day=m.service_day and p.src=m.src)
          select * from labeled""")
-        q("drop table pairs; drop table events")
+
         q(
-            """create table gaps as with byday as (
+            """create or replace table gaps as with byday as (
             select garage,service_day,bus,count(distinct src) sources from preliminary where covered group by all),
             slots as (select garage,service_day,bus,time_bucket(interval '30 minutes',ts) slot,
             min(src) present,min(ts) first_event,max(ts) last_event,count(*) events,sum(riders)::bigint units,
@@ -336,10 +404,12 @@ class Report:
             if(sources=1,'Bus absent all shared day','One-sided 30 min') finding,
             slot,first_event,last_event,routes,runs,trips,events,units from slots join byday using(garage,service_day,bus)"""
         )
-        q("""create table results as select p.* exclude(status),g.finding gap_hint,
+        q(
+            """create or replace table results as select p.* exclude(status),g.finding gap_hint,
           case when p.status='Unmatched' and g.finding is not null then g.finding
           else p.status end status from preliminary p left join gaps g
           on p.covered and p.garage=g.garage and p.service_day=g.service_day and p.bus=g.bus
-          and time_bucket(interval '30 minutes',p.ts)=g.slot""")
+          and time_bucket(interval '30 minutes',p.ts)=g.slot"""
+        )
         q("drop table preliminary")
         progress(0.98, "Preparing investigation views")
