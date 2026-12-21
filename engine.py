@@ -5,7 +5,6 @@ from pathlib import Path
 import duckdb
 
 CODES = "114,115,116,118,119,143,192,193,194,212"
-TYPES = "Got Fare,Period Pass,Stored Ride Card,Stored Value,Transfer Received,Token or Ticket,Mobile Ticket Transaction,Smart card usage - period,Smart card usage - ride,Smart card usage - value"
 
 
 def quote(s):
@@ -89,13 +88,10 @@ def schema(path, side):
         x in h for x in ("transactiontype", "transactiontypes")
     ):
         raise ValueError("Upload GDS Transaction Detail in the second box.")
-    if (
-        side == "GFL"
-        and detail
-        and "transactiontimestamp" not in h
-        and "productttp" not in h
-    ):
-        raise ValueError("Use the GFL Ridership tab or Transaction Details export.")
+    if side == "GFL" and detail:
+        raise ValueError(
+            "Export Raw Data from the GFL Ridership tab. Transaction Details has no reported rider count."
+        )
     fields = dict(
         stamp=col("datetime transactiontime transactiontimestamp timestamp", True),
         bus=col("bus busnumber busid", True),
@@ -142,9 +138,7 @@ class Report:
         gfl,
         gds,
         codes=CODES,
-        types=TYPES,
-        exclude="",
-        aliases="",
+        summaries=(),
         full=False,
         days=7,
         progress=lambda *x: None,
@@ -152,23 +146,9 @@ class Report:
         if not gfl or not gds:
             raise ValueError("Select both source systems.")
         q = self.db.execute
-        maps = []
-        locked = set()
-        for line in aliases.splitlines():
-            if not line.strip():
-                continue
-            if "=" not in line:
-                raise ValueError("Enter one garage mapping per line, e.g. VIA_GC1=1.")
-            a, b = line.upper().split("=", 1)
-            locked.add(b.strip())
-            maps.append(f"when upper(loc)={quote(a.strip())} then {quote(b.strip())}")
-        garage = (
-            "case "
-            + " ".join(maps)
-            + """ when upper(loc) in ('','NOT SET','UNKNOWN','N/A') then ''
+        garage = """case when upper(loc) in ('','NOT SET','UNKNOWN','N/A') then ''
           when regexp_matches(upper(loc),'(^[0-9]+$|GC[0-9]+$|^LOCATION [0-9]+$)') then
           cast(try_cast(regexp_extract(loc,'[0-9]+$') as bigint) as varchar) else upper(loc) end"""
-        )
         inputs = []
         for s, files in [("GFL", gfl), ("GDS", gds)]:
             for idx, p in enumerate(files):
@@ -205,12 +185,10 @@ class Report:
              when '{s}'='GFL' and try_cast(k as integer)>14 then ''
              when k in ('0','0.0') then '' else upper(k) end"""
             accept = (
-                f"regexp_extract(kind,'^[0-9]+') in ({items(codes)})"
-                if s == "GDS"
-                else f"upper(kind) in ({items(types)})"
+                f"regexp_extract(kind,'^[0-9]+') in ({items(codes)}) and upper(k)<>'DMP'"
+                if detail
+                else "true"
             )
-            if not detail:
-                accept = "true"
             q(f"""create or replace temp table parsed as
              with norm as (select *,{rawkey} ky,
               try_cast(case when upper(combined) like 'TTP%' then regexp_extract(combined,'[0-9]+') else t end as integer) tt,
@@ -221,7 +199,7 @@ class Report:
              select '{s}' src,{n} file_no,ts,coalesce({garage},'') garage,loc,bus,box,route,run,
               case when upper(trip)='NOT SET' then '' else trip end trip,driver,product,kind,fare,
               {('1' if detail else 'try_cast(qty as bigint)')} riders,
-              ({accept}) and {("upper(fare) not in ("+items(exclude)+") and upper(k)<>'DMP' and not ('"+s+"'='GFL' and k='64')" if detail else 'true')} eligible
+              ({accept}) eligible
              from tagged""")
             count, bad, used = q(
                 "select count(*),countif(ts is null or riders is null),countif(eligible) from parsed"
@@ -265,7 +243,7 @@ class Report:
               select *,n/sum(n) over(partition by gfl) p,n/sum(n) over(partition by gds) r from votes order by n desc"""
             ).fetchall()
             for a, b, n, buses, clocks, pct, rev in votes:
-                if a in right or b in left or a in locked or b in locked:
+                if a in right or b in left:
                     continue
                 if n >= 10 and clocks >= 5 and min(pct, rev) >= 0.95:
                     self.auto_garages.append((a, b, n, buses))
@@ -321,11 +299,18 @@ class Report:
         blocks as (select *,sum(flag) over(partition by garage,service_day order by lo,hi) grp from flags)
         select garage,service_day,min(lo) lo,max(hi) hi from blocks group by garage,service_day,grp"""
         )
+        self.summaries = summaries
+        for summary in summaries:
+            summary.align(self, full)
+        self.total_gfl = q("select sum(riders) from mapped where src='GFL'").fetchone()[
+            0
+        ]
+        predicate = " or ".join(x.predicate for x in summaries) or "true"
         progress(0.63, "Pairing same-second events without reusing transactions")
         q(
-            """create table events as select m.*,w.lo is not null covered,
+            f"""create table events as select m.*,w.lo is not null and coalesce(({predicate}),false) covered,
           row_number() over(partition by m.garage,m.bus,m.ts,m.fare,m.src order by m.route,m.run,m.trip,m.driver,m.product,m.riders,m.file_no) seq
-          from mapped m left join windows w on m.garage=w.garage and m.ts between w.lo and w.hi where eligible"""
+          from mapped m left join (select garage as wg,lo,hi from windows) w on m.garage=w.wg and m.ts between w.lo and w.hi where eligible"""
         )
         q(
             """create table baseline as select *, count(*) over w=2 and bus not in ('','0') paired,
