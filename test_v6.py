@@ -22,33 +22,79 @@ class Checks(unittest.TestCase):
             "Location,Transaction_Types,date_time,bus,Route,Run,Trip,Keys,TTP\n1,119,11/01/2026 09:00:00,31,21,15,6,2,\n1,119,11/01/2026 10:00:00,31,21,15,6,2,\n1,143,11/01/2026 12:00:00,31,21,15,6,,5\n1,119,11/01/2026 12:00:00,31,21,15,6,2,\n"
         )
 
-    def test_history(self):
-        a = dict(P, start="2026-10-01")
-        b = dict(P, start="2026-11-01 12:00", version="2", fares=["TTP 5"])
-        self.r.build([self.g], [self.d], validate(json.loads(json.dumps([b, a]))))
-        self.assertEqual(
-            self.r.db.execute(
-                "select version,fare from results where covered and src='GDS' order by ts"
-            ).fetchall(),
-            [("1", "KEY 2"), ("2", "TTP 5")],
-        )
-        self.assertEqual(trips(self.r, "covered").iloc[0].GDS, 2)
+    def test_profile_ignores_old_dates(self):
+        a = dict(P, start="2026-12-01", end="2027-01-01", fares=["KEY 2", "TTP 5"])
+        self.r.build([self.g], [self.d], validate(json.loads(json.dumps([a]))))
+        self.assertNotIn("start", self.r.configs[0])
+        self.assertEqual(trips(self.r, "covered").iloc[0].GDS, 3)
         self.r.reanalyze(["TTP 5"])
-        self.assertEqual(trips(self.r, "covered").iloc[0].GDS, 1)
-        self.r.reanalyze([])
         self.assertEqual(trips(self.r, "covered").iloc[0].GDS, 2)
+        self.r.reanalyze([])
+        self.assertEqual(trips(self.r, "covered").iloc[0].GDS, 3)
 
-    def test_missing(self):
-        with self.assertRaisesRegex(ValueError, "coverage"):
-            self.r.build([self.g], [self.d], [dict(P, start="2026-11-01 11:00")])
+    def test_percent(self):
+        from presentation import percent, level
 
-    def test_overlap(self):
-        with self.assertRaisesRegex(ValueError, "Overlapping"):
+        for a, b, expected in [
+            (0, 0, "Balanced"),
+            (1, 0, "Major"),
+            (10000, 9999, "Minor"),
+            (1000, 999, "Review"),
+            (10000, 9990, "Review"),
+            (200, 199, "Major"),
+            (13154, 13211, "Review"),
+            (16582, 16408, "Major"),
+        ]:
+            self.assertEqual(level(percent(a, b)), expected)
+            self.assertEqual(percent(a, b), -percent(b, a))
+            self.assertEqual(percent(a, b), percent(100 * a, 100 * b))
+        self.assertEqual(level(0.25, (0.3, 1)), "Minor")
+
+    def test_breakdown(self):
+        from day_view import comparison
+
+        self.d.write_text(
+            self.d.read_text().replace("10:00:00,31,21,15,6", "10:00:00,31,22,15,6")
+        )
+        self.r.build([self.g], [self.d], [P])
+        row = comparison(self.r, "covered", "service_day").iloc[0]
+        self.assertEqual(
+            (
+                row.unpaired_gfl,
+                row.unpaired_gds,
+                row.assignment_mismatches,
+                row.difference,
+            ),
+            (1, 1, 1, 0),
+        )
+        self.assertEqual(
+            comparison(self.r, "covered and src='GDS'", "service_day")
+            .iloc[0]
+            .assignment_mismatches,
+            1,
+        )
+
+    def test_style(self):
+        from presentation import display, annotate
+        import pandas as pd
+
+        f = pd.DataFrame(
+            dict(
+                GFL=[10000] * 4,
+                GDS=[10000, 9999, 9990, 9950],
+                difference=[0, 1, 10, 50],
+            )
+        )
+        html = display(f).to_html()
+        for color in ["#F1F2F3", "#FFE8C8", "#FFDADA"]:
+            self.assertIn(color, html)
+        self.assertEqual(list(annotate(f).gap_pct), [0, 0.01, 0.1, 0.5])
+        self.assertNotIn("Priority", f)
+
+    def test_multiple_versions(self):
+        with self.assertRaisesRegex(ValueError, "multiple"):
             resolve(
-                [
-                    dict(P, start="2026-10-01", end="2026-12-01"),
-                    dict(P, start="2026-11-01"),
-                ],
+                [dict(P, start="2026-01-01"), dict(P, start="2026-11-01", version="2")],
                 ["1"],
                 [],
             )

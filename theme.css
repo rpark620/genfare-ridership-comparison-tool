@@ -1,0 +1,19 @@
+.block-container {padding-top:3.6rem;max-width:1550px}
+html,body,[data-testid=stAppViewContainer],.stApp,button,input,textarea,[data-testid=stMarkdownContainer] p,[data-baseweb=select] {font-family:Aptos,Calibri,Arial,sans-serif}
+h1,h2,h3,[data-testid=stMetricValue],.brand,.severity {font-family:Replica,Calibri,Aptos,Arial,sans-serif!important;color:#002F6C;letter-spacing:-.025em}
+h1 {font-size:clamp(1.9rem,3vw,2.65rem)!important;padding:.3rem 0 .55rem!important}
+h3 {font-size:1.4rem!important}
+.brand{display:flex;align-items:center;gap:12px;color:#004C97;font-weight:700;font-size:13px;text-transform:uppercase;letter-spacing:.12em}
+.brand:before{content:"";width:34px;height:16px;transform:skew(-35deg);margin-left:6px;background:linear-gradient(90deg,#002F6C 24%,transparent 24% 36%,#004C97 36% 61%,transparent 61% 73%,#0084D5 73%)}
+.brand small{font-size:11px;background:#E8F3FC;border-radius:4px;padding:3px 7px;letter-spacing:.06em}
+[data-testid=stMetric]{background:#F6FAFE;color:#004C97;border:1px solid #DBE7F2;border-top:3px solid #0084D5;border-radius:6px;padding:13px 16px}
+[data-testid=stMetricLabel] p,[data-testid=stWidgetLabel] p{font-weight:600;color:#004C97}
+[data-testid=stMetricValue]{font-variant-numeric:tabular-nums;font-weight:600}
+[data-testid=stSidebar]{min-width:275px;border-right:1px solid #DCE6EF}
+[data-testid=stFileUploaderDropzone]{border:1px dashed #93B8D9}
+[data-testid=stRadio] [role=radiogroup]{gap:.4rem;border-bottom:1px solid #DCE6EF;padding-bottom:8px}
+[data-testid=stRadio] label{padding:5px 9px;border-radius:5px}
+[data-testid=stRadio] label:has(input:checked){background:#E5F2FD;color:#004C97;font-weight:700}
+.severity{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:14px;letter-spacing:0}
+.severity span{padding:4px 10px;border-radius:5px;font-variant-numeric:tabular-nums}
+.severity strong{margin-right:5px}

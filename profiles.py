@@ -1,6 +1,5 @@
-"""Fare structure snapshots and date-bounded agency profiles."""
+"""Fare structure snapshots and full-period agency profiles."""
 
-from datetime import datetime
 import io, json, re
 from pypdf import PdfReader
 
@@ -36,8 +35,6 @@ def read_pdf(blob):
         garage=garage,
         version=version,
         fares=sorted(fares),
-        start="",
-        end="",
     )
 
 
@@ -55,20 +52,13 @@ def validate(profiles):
             or not all(re.fullmatch(LABEL, f) for f in p["fares"])
         ):
             raise ValueError("Invalid garage, version or fare in profile.")
-        for k in ["start", "end"]:
-            if p[k]:
-                if not re.fullmatch(
-                    r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?", p[k]
-                ):
-                    raise ValueError(
-                        "Use YYYY-MM-DD or YYYY-MM-DD HH:MM in local time."
-                    )
-                datetime.fromisoformat(p[k])
-    return profiles
+    return [
+        {k: p[k] for k in ("agency", "garage", "version", "fares")} for p in profiles
+    ]
 
 
 def resolve(profiles, garages, aliases, required=None):
-    validate(profiles)
+    profiles = validate(profiles)
     clean = lambda x: re.sub("[^A-Z0-9]", "", x.upper())
     out = []
     for p in profiles:
@@ -93,31 +83,10 @@ def resolve(profiles, garages, aliases, required=None):
         rows = [p for p in out if p["location"] == g]
         if not rows and (required is None or g in required):
             raise ValueError(f"Missing a fare structure for garage {g}.")
-        if len(rows) > 1 and any(not p["start"] for p in rows):
+        if len(rows) > 1:
             raise ValueError(
-                f"Enter deployment starts for every version of garage {g}."
+                f"Garage {g} has multiple fare structures. Supply one version for the full comparison."
             )
-        rows.sort(
-            key=lambda p: (
-                datetime.fromisoformat(p["start"]) if p["start"] else datetime.min
-            )
-        )
-        for i, p in enumerate(rows):
-            next_start = rows[i + 1]["start"] if i + 1 < len(rows) else ""
-            p["end"] = p["end"] or next_start
-            if p["end"] and (
-                (
-                    p["start"]
-                    and datetime.fromisoformat(p["start"])
-                    >= datetime.fromisoformat(p["end"])
-                )
-                or (
-                    next_start
-                    and datetime.fromisoformat(p["end"])
-                    > datetime.fromisoformat(next_start)
-                )
-            ):
-                raise ValueError(f"Overlapping or empty deployment intervals for {g}.")
     return out
 
 
@@ -140,30 +109,19 @@ def apply(r, profiles):
         ).fetchall()
     ]
     r.configs = resolve(profiles, known, r.auto_garages, required=garages)
-    q(
-        "create table config(id integer,garage varchar,version varchar,lo timestamp,hi timestamp)"
-    )
+    q("create table config(id integer,garage varchar,version varchar)")
     q("create table enabled(id integer,fare varchar)")
     for i, p in enumerate(r.configs):
         q(
-            "insert into config values (?,?,?,?,?)",
-            [i, p["location"], p["version"], p["start"] or None, p["end"] or None],
+            "insert into config values (?,?,?)",
+            [i, p["location"], p["version"]],
         )
         r.db.executemany(
             "insert into enabled values (?,?)", [(i, f) for f in set(p["fares"])]
         )
-    missing = q("""select w.garage,min(w.service_day) from windows w where
-    (select coalesce(sum(epoch_us(least(w.hi+interval 1 microsecond,coalesce(c.hi,'infinity'::timestamp)))-epoch_us(greatest(w.lo,coalesce(c.lo,'-infinity'::timestamp)))),0)
-    from config c where c.garage=w.garage and (c.lo is null or c.lo<=w.hi) and (c.hi is null or c.hi>w.lo))
-    < epoch_us(w.hi)-epoch_us(w.lo)+1 group by 1""").fetchall()
-    if missing:
-        raise ValueError(
-            "Missing configuration coverage starting at "
-            + ", ".join(f"garage {g} on {d}" for g, d in missing)
-        )
     q(
         """create view classified as select m.*,c.version,e.id is not null enabled from mapped m
-    left join config c on m.garage=c.garage and (c.lo is null or m.ts>=c.lo) and (c.hi is null or m.ts<c.hi)
+    left join config c on m.garage=c.garage
     left join enabled e on c.id=e.id and m.fare=e.fare"""
     )
     q(
