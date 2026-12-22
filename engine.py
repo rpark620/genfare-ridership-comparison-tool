@@ -3,7 +3,7 @@
 import csv, gzip, re, shutil, tempfile, zipfile
 from pathlib import Path
 import duckdb
-from rider_scope import rider_rows
+from profiles import apply
 
 CODES = "114,115,116,118,119,143,192,193,194,212"
 
@@ -138,6 +138,7 @@ class Report:
         self,
         gfl,
         gds,
+        profiles,
         codes=CODES,
         summaries=(),
         full=False,
@@ -300,10 +301,15 @@ class Report:
         )
         q(
             f"""create table windows as with intersections as (select distinct a.garage,a.service_day,{bounds}
-        from spans a join spans b using(garage,service_day) where a.src='GFL' and b.src='GDS'),
+        from spans a join spans b using(garage,service_day) where a.src='GFL' and b.src='GDS' and a.garage<>'Unknown'),
         flags as (select *,if(lo>max(hi) over(partition by garage,service_day order by lo,hi rows between unbounded preceding and 1 preceding),1,0) flag from intersections where lo<=hi),
         blocks as (select *,sum(flag) over(partition by garage,service_day order by lo,hi) grp from flags)
         select garage,service_day,min(lo) lo,max(hi) hi from blocks group by garage,service_day,grp"""
+        )
+        self.outside = self.frame(
+            """select garage,service_day,string_agg(distinct src,', ') observed_sources,
+            sum(records)::bigint source_rows from spans anti join windows using(garage,service_day)
+            group by all order by 1,2"""
         )
         self.summaries = summaries
         for summary in summaries:
@@ -312,52 +318,13 @@ class Report:
             0
         ]
         self.days = days
-        self.verified = {}
-        self._build_riders(self.verified, progress)
+        apply(self, profiles)
+        self._build_riders(progress)
         self.reanalyze([], progress)
 
-    def verify_fares(self, verified):
-        clean = {i: set(v) for i, v in verified.items()}
-        for i, values in clean.items():
-            if i not in range(len(self.summaries)) or not values <= {
-                f for f in self.summaries[i].labels if f.startswith("TTP ")
-            }:
-                raise ValueError("Unrecognized TTP")
-            s = self.summaries[i]
-            if values:
-                if s.key_total is None:
-                    raise ValueError(
-                        "RouteSum key riders are required to check this selection."
-                    )
-                remaining = {}
-                for (_, route), n in s.summary.items():
-                    remaining[route] = remaining.get(route, 0) + n
-                for k in s.key_riders.values():
-                    for route, n in k.items():
-                        remaining[route] = remaining.get(route, 0) - n
-                for (_, route, fare), n in s.usage.items():
-                    if fare in values:
-                        remaining[route] = remaining.get(route, 0) - n
-                if any(n < 0 for n in remaining.values()):
-                    raise ValueError(
-                        "The selected TTPs and reported key riders exceed RouteSum ridership on at least one route. Check the selection."
-                    )
+    def _build_riders(self, progress):
         q = self.db.execute
-        q("begin")
-        try:
-            self._build_riders(clean, lambda *args: None)
-            self._pairs(self.excluded)
-            self._diagnostics(lambda *args: None)
-            q("commit")
-        except Exception:
-            q("rollback")
-            raise
-        self.verified = clean
-
-    def _build_riders(self, verified, progress):
-        q = self.db.execute
-        rider_rows(self, verified)
-        predicate = " or ".join(x.predicate for x in self.summaries) or "true"
+        predicate = "true"
         progress(0.63, "Pairing same-second events without reusing transactions")
         q(
             f"""create table events as select m.*,w.lo is not null and coalesce(({predicate}),false) covered,
