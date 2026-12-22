@@ -32,23 +32,98 @@ class Checks(unittest.TestCase):
         self.r.reanalyze([])
         self.assertEqual(trips(self.r, "covered").iloc[0].GDS, 3)
 
+    def test_zero_trip(self):
+        self.g.write_text(
+            self.g.read_text()
+            .replace(",6,Key TWO", ",,Key TWO")
+            .replace(",6,TTP 5", ",Not Set,TTP 5")
+        )
+        self.d.write_text(
+            self.d.read_text().replace(",6,2,", ",0,2,").replace(",6,,5", ",0.0,,5")
+        )
+        self.r.build([self.g], [self.d], [dict(P, fares=["KEY 2", "TTP 5"])])
+        rows = trips(self.r, "covered and paired")
+        self.assertEqual(len(rows), 1)
+        row = rows.iloc[0]
+        self.assertEqual(
+            (row.trip, row.GFL, row.GDS, row.assignment_mismatches), ("0", 2, 2, 0)
+        )
+        self.assertEqual(trips(self.r, "covered and trip='0'").iloc[0].difference, -1)
+
+    def test_distinct_trip(self):
+        self.d.write_text(self.d.read_text().replace(",6,2,", ",7,2,"))
+        self.r.build([self.g], [self.d], [P])
+        self.assertEqual(set(trips(self.r, "covered and paired").trip), {"6", "7"})
+
+    def test_public_labels(self):
+        import pandas as pd
+        from presentation import public_frame
+
+        data = public_frame(
+            pd.DataFrame(
+                dict(GFL=[1], unpaired_gfl=[1], src=["GFL"], gfl_day=["2026-11-13"])
+            )
+        )
+        self.assertEqual(
+            list(data.columns),
+            ["Genfare Link", "Unpaired Genfare Link", "src", "Genfare Link Day"],
+        )
+        self.assertEqual(data.src.iloc[0], "Genfare Link")
+
     def test_percent(self):
         from presentation import percent, level
 
         for a, b, expected in [
             (0, 0, "Balanced"),
-            (1, 0, "Major"),
+            (1, 0, "Minor"),
             (10000, 9999, "Minor"),
-            (1000, 999, "Review"),
+            (1000, 999, "Minor"),
             (10000, 9990, "Review"),
-            (200, 199, "Major"),
+            (200, 199, "Minor"),
+            (2000, 1990, "Major"),
+            (0, 9, "Minor"),
+            (0, 10, "Major"),
             (13154, 13211, "Review"),
             (16582, 16408, "Major"),
         ]:
-            self.assertEqual(level(percent(a, b)), expected)
+            self.assertEqual(level(percent(a, b), a - b), expected)
             self.assertEqual(percent(a, b), -percent(b, a))
             self.assertEqual(percent(a, b), percent(100 * a, 100 * b))
-        self.assertEqual(level(0.25, (0.3, 1)), "Minor")
+        self.assertEqual(level(0.25, 10, (0.3, 1)), "Minor")
+
+    def test_small_rows(self):
+        import pandas as pd
+        from presentation import annotate, legend
+
+        self.assertNotIn("%", legend())
+        half_hours = pd.DataFrame(
+            dict(
+                present_in=["GDS", "GFL", "GDS"],
+                riders=[1, 7, 10],
+                gap_hint=["gap"] * 3,
+            )
+        )
+        self.assertEqual(
+            annotate(half_hours).Priority.tolist(), ["Minor", "Minor", "Major"]
+        )
+        routes = pd.DataFrame(
+            dict(GFL=[1, 0, 35], GDS=[0, 2, 35], Difference=[1, -2, 0])
+        )
+        self.assertEqual(
+            annotate(routes).Priority.tolist(), ["Minor", "Minor", "Balanced"]
+        )
+
+    def test_fare_ranking(self):
+        from day_view import comparison
+
+        self.r.db.execute("""create table results as select * from (values
+        ('A',1),('B',15),('C',110),('D',5),('E',10)) t(fare,riders)
+        cross join (select 'GFL' src,false paired,false assignment,1 garage,1 bus,1 ts,1 seq)
+        union all select 'B',25,'GDS',false,false,1,1,1,1
+        union all select 'C',100,'GDS',false,false,1,1,1,1""")
+        self.assertEqual(
+            comparison(self.r, "true", "fare").fare.tolist(), ["E", "B", "C", "D", "A"]
+        )
 
     def test_breakdown(self):
         from day_view import comparison

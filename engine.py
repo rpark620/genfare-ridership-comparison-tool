@@ -204,7 +204,7 @@ class Report:
               case when ky in ('PRE','PRESET') then 'PRESET' when ky<>'' then 'KEY '||ky
               when tt>0 and tt<>255 then 'TTP '||tt else 'Unclassified' end fare from norm)
              select '{s}' src,{n} file_no,ts,coalesce({garage},'') garage,loc,bus,box,route,run,
-              case when upper(trip)='NOT SET' then '' else trip end trip,driver,product,kind,fare,
+              case when upper(trip) in ('','NOT SET') or regexp_full_match(trip,'0+([.]0+)?') then '0' else trip end trip,driver,product,kind,fare,
               {amount} riders,
               ({accept}) eligible
              from tagged""")
@@ -334,7 +334,7 @@ class Report:
         q(
             """create or replace table baseline as select *, count(*) over w=2 and bus not in ('','0') paired,
         max(route) over w<>min(route) over w or max(run) over w<>min(run) over w or
-        max(coalesce(nullif(trip,''),'0')) over w<>min(coalesce(nullif(trip,''),'0')) over w or
+        max(trip) over w<>min(trip) over w or
         max(driver) over w<>min(driver) over w assignment,
         max(riders) over w<>min(riders) over w qty_diff
         from events window w as (partition by garage,bus,ts,fare,seq)"""

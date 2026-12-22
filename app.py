@@ -9,6 +9,8 @@ from reported import Summary
 from day_view import trips, comparison, COUNTS
 
 from presentation import (
+    public_frame,
+    public_name,
     display,
     label,
     legend,
@@ -19,10 +21,10 @@ from presentation import (
     BARS,
 )
 
-st.set_page_config(page_title="Genfare | Ridership 6.2", layout="wide")
+st.set_page_config(page_title="Genfare | Ridership 6.4", layout="wide")
 st.html("<style>" + Path(__file__).with_name("theme.css").read_text() + "</style>")
 st.html(
-    '<div class="brand">Genfare &nbsp; / &nbsp; Parallel Testing <small>V6.2</small></div>'
+    '<div class="brand">Genfare &nbsp; / &nbsp; Parallel Testing <small>V6.4</small></div>'
 )
 st.title("Ridership Reconciliation")
 state = st.session_state
@@ -35,11 +37,11 @@ def reset():
 
 def sources():
     st.write(
-        "Compare GFL rider quantities with Legacy fares that count toward ridership."
+        "Compare Genfare Link rider quantities with Legacy fares that count toward ridership."
     )
     left, right = st.columns(2)
     types = ["csv", "txt", "gz", "zip"]
-    g = left.file_uploader("GFL · Ridership Raw Data", types, True)
+    g = left.file_uploader("Genfare Link · Ridership Raw Data", types, True)
     d = right.file_uploader("GDS · Transaction Detail", types, True)
     files = left.file_uploader(
         "Fare Structures · One PDF Per Garage Or A Saved Profile",
@@ -99,7 +101,9 @@ def sources():
                     profiles,
                     full=full,
                     summaries=summaries,
-                    progress=lambda x, y: progress.progress(x, y),
+                    progress=lambda x, y: progress.progress(
+                        x, y.replace("GFL", "Genfare Link")
+                    ),
                 )
             r.elapsed = time.perf_counter() - start
             r.full = full
@@ -109,7 +113,7 @@ def sources():
         except Exception as e:
             r.close()
             progress.empty()
-            st.error(f"Unable to reconcile. {e}")
+            st.error(f"Unable to reconcile. {e}".replace("GFL", "Genfare Link"))
             return
         st.rerun()
 
@@ -122,7 +126,7 @@ df = r.frame
 
 
 def export(frame, title):
-    data = annotate(frame, thresholds).copy()
+    data = public_frame(annotate(frame, thresholds))
     for c in data.select_dtypes(include=["object", "string"]):
         data[c] = data[c].map(
             lambda s: (
@@ -142,7 +146,11 @@ def export(frame, title):
 
 
 def columns(frame):
-    cfg = {k: label(k) for k in frame.columns}
+    cfg = {public_name(k): label(k) for k in frame.columns}
+    if "unpaired_gfl" in frame:
+        cfg["Unpaired Genfare Link"] = st.column_config.NumberColumn(
+            "Unpaired Genfare Link", width=170
+        )
     cfg["gap_pct"] = st.column_config.NumberColumn(
         "Gap %",
         help="Signed rider difference divided by the larger rider total for this row.",
@@ -196,7 +204,7 @@ def chart_day(data, tag, reported):
     )
     values = annotate(values, thresholds)
     order = values.day_label.tolist()
-    title = "Rider Gap (%)"
+    title = "Rider Gap"
     focus = alt.selection_point(
         name="pickday", fields=["service_day"], toggle=False, clear="dblclick"
     )
@@ -216,9 +224,9 @@ def chart_day(data, tag, reported):
                 ),
             ),
             y=alt.Y(
-                "gap_pct:Q",
+                "difference:Q",
                 title=title,
-                axis=alt.Axis(format="~s"),
+                axis=alt.Axis(format=",", tickMinStep=1),
                 scale=alt.Scale(zero=True),
             ),
             color=alt.Color(
@@ -230,14 +238,13 @@ def chart_day(data, tag, reported):
             tooltip=[
                 alt.Tooltip("service_day:N", title="Service Date"),
                 alt.Tooltip("Priority:N"),
-                alt.Tooltip("GFL:Q", title="GFL Riders", format=","),
+                alt.Tooltip("GFL:Q", title="Genfare Link Riders", format=","),
                 alt.Tooltip(
                     "GDS:Q",
                     title="GDS riders",
                     format=",",
                 ),
-                alt.Tooltip("difference:Q", title="GFL − GDS", format="+,"),
-                alt.Tooltip("gap_pct:Q", title=title, format="+.4~g"),
+                alt.Tooltip("difference:Q", title="Genfare Link − GDS", format="+,"),
             ],
         )
         .add_params(focus)
@@ -277,14 +284,14 @@ def metrics(cond):
     a, b = totals(cond)
     for col, label, val in zip(
         st.columns(4),
-        ["GFL Riders", "GDS Reconstructed", "GFL − GDS", "Gap %"],
+        ["Genfare Link Riders", "GDS Reconstructed", "Genfare Link − GDS", "Gap %"],
         [f"{a:,}", f"{b:,}", f"{a-b:+,}", fmt_pct(percent(a, b))],
     ):
         col.metric(label, val)
     if r.excluded:
         x, y = totals(cond, "baseline")
         st.caption(
-            f"Before exclusions · GFL {x:,}  /  GDS {y:,}  /  Difference {x-y:+,}"
+            f"Before exclusions · Genfare Link {x:,}  /  GDS {y:,}  /  Difference {x-y:+,}"
         )
 
     return a, b
@@ -314,6 +321,9 @@ def drill(cond, tag):
     if row is not None:
         cond += f" and garage={quote(row.garage)} and bus={quote(row.bus)}"
     st.subheader("Routes, Runs And Trips")
+    st.caption(
+        "Trip 0 includes blank, Not Set and zero trip values from either system."
+    )
     detail = trips(r, cond)
     trip = pick(detail, tag + "trips")
     if trip is not None:
@@ -407,13 +417,16 @@ if page not in ["Configuration", "Data Quality", "Date Shifts"]:
     a, b = metrics(cond)
 
     if page != "Transactions":
-        st.html(legend(thresholds))
+        st.html(legend())
         st.caption(
-            "Each row uses (GFL − GDS) divided by the larger count. Color reflects the size of the gap in either direction."
+            "Gaps of 1–9 riders are Minor. Larger gaps come first, sorted by percentage within each group."
         )
         with st.expander("How To Read The Counts"):
             st.write(
-                "Unpaired GFL and Unpaired GDS count records without a match in the other system. Assignment Mismatches counts matched pairs with a different route, run, trip or driver once per group. A pair spanning two trips appears under both trips. The daily count includes it only once."
+                "Gap % divides the signed difference by the larger rider count on the row. For gaps of 10 riders or more, Review starts at 0.1% and Major at 0.5% in either direction."
+            )
+            st.write(
+                "Unpaired Genfare Link and Unpaired GDS count records without a match in the other system. Assignment Mismatches counts matched pairs with a different route, run, trip or driver once per group. A pair spanning two trips appears under both trips. The daily count includes it only once."
             )
             st.write(
                 "Difference counts riders. The other columns count records or pairs. Opposing gaps can cancel, and a record can represent multiple riders. Filters apply after matching."
@@ -427,16 +440,24 @@ if page == "Overview":
             if r.full and not s.comparison.empty:
                 a, b = s.comparison[["GFL", "GDS"]].sum()
                 st.write(
-                    f"Comparable RouteSum scope · GFL {a:,}  /  GDS reported {b:,}  /  Difference {a-b:+,}"
+                    f"Comparable RouteSum scope · Genfare Link {a:,}  /  GDS reported {b:,}  /  Difference {a-b:+,}"
                 )
-                table(s.comparison, "Reported routes")
+                routes = s.comparison
+                ranked = routes.assign(
+                    volume=routes.Difference.abs(),
+                    rate=[abs(percent(x, y)) for x, y in zip(routes.GFL, routes.GDS)],
+                )
+                ranked = ranked.assign(large=ranked.volume >= 10).sort_values(
+                    ["large", "rate", "volume"], ascending=False
+                )
+                table(ranked[routes.columns].reset_index(drop=True), "Reported routes")
             else:
                 st.info(
                     "Route comparison requires full-day coverage and supported RouteSum criteria."
                 )
     st.subheader("Daily Rider Difference")
     st.caption(
-        "Above zero means more GFL riders. Below zero means more GDS riders. Select a bar or a date to investigate."
+        "Above zero means more Genfare Link riders. Below zero means more GDS riders. Select a bar or a date to investigate."
     )
     days = group(cond, "service_day::varchar service_day")
     if not days.empty:
@@ -468,7 +489,7 @@ elif page == "Keys & TTPs":
     if not fares.empty:
         fares["Review"] = [
             (
-                "Check GFL setting or coverage"
+                "Check Genfare Link setting or coverage"
                 if a == 0
                 else (
                     "Check Legacy definition or coverage"
@@ -486,7 +507,8 @@ elif page == "Keys & TTPs":
                 display(fares, thresholds),
                 key=f"fares-{state.rev}-{hashlib.md5(cond.encode()).hexdigest()}",
                 column_config=columns(fares),
-                disabled=list(fares.columns[1:]) + ["Priority", "gap_pct"],
+                disabled=[public_name(k) for k in fares.columns[1:]]
+                + ["Priority", "gap_pct"],
                 hide_index=True,
                 width="stretch",
                 height=430,
@@ -520,7 +542,7 @@ elif page == "Missing Activity":
     table(
         df(
             f"""select garage,bus,time_bucket(interval '30 minutes',ts) as slot, gap_hint,src as present_in,
-    min(ts) first_seen,max(ts) last_seen,sum(riders)::bigint riders,string_agg(distinct route,', ') routes,string_agg(distinct run,', ') runs,string_agg(distinct trip,', ') trips from results where {cond} and gap_hint is not null group by all order by slot"""
+    min(ts) first_seen,max(ts) last_seen,sum(riders)::bigint riders,string_agg(distinct route,', ') routes,string_agg(distinct run,', ') runs,string_agg(distinct trip,', ') trips from results where {cond} and gap_hint is not null group by all order by sum(riders) desc,slot"""
         ),
         "Activity gaps",
     )
@@ -571,7 +593,7 @@ else:
     if not r.outside.empty:
         st.write("Garage-Days Without Shared Coverage")
         table(r.outside, "Outside coverage")
-    st.write(f"All uploaded GFL Riders · {r.total_gfl:,}")
+    st.write(f"All uploaded Genfare Link Riders · {r.total_gfl:,}")
     for a, b, n, _ in r.auto_garages:
         st.write(f"{a} → {b} · {n:,} matching signatures")
     if r.unresolved:

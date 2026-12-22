@@ -20,7 +20,7 @@ def comparison(report, condition, dims, times=False):
       {observed}
       from results where {condition} group by all)
     select * {skip},GFL-GDS as difference {clocks}
-    from summary order by coalesce(abs(GFL-GDS)/nullif(greatest(GFL,GDS),0),0) desc,
+    from summary order by (abs(GFL-GDS)>=10) desc, coalesce(abs(GFL-GDS)/nullif(greatest(GFL,GDS),0),0) desc,
     abs(GFL-GDS) desc,unpaired_gfl+unpaired_gds+assignment_mismatches desc,1"""
         + (
             ",2,3,4,5"

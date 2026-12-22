@@ -30,7 +30,11 @@ def percent(a, b):
     return 100 * (a - b) / max(a, b) if max(a, b) else 0.0
 
 
-def level(pct, thresholds=DEFAULTS):
+def level(pct, difference, thresholds=DEFAULTS):
+    if not difference:
+        return "Balanced"
+    if abs(difference) < 10:
+        return "Minor"
     n = abs(pct)
     orange, red = thresholds
     return (
@@ -44,21 +48,35 @@ def fmt_pct(n):
     return "0%" if not n else f"{n:+.3g}%"
 
 
-def legend(thresholds):
-    orange, red = thresholds
-    ranges = ["0%", f"&lt; {orange:g}%", f"{orange:g}% – &lt; {red:g}%", f"≥ {red:g}%"]
+def legend():
     chips = "".join(
-        f'<span style="border:1px solid {BARS[label] if i else "#C8D6E2"};background:{color};color:{INK[label]}"><b>{label}</b> &nbsp;{ranges[i]}</span>'
+        f'<span style="border:1px solid {BARS[label] if i else "#C8D6E2"};background:{color};color:{INK[label]}"><b>{label}</b></span>'
         for i, (label, color) in enumerate(COLORS.items())
     )
-    return (
-        '<div class="severity"><strong>Rider Gap By Percentage</strong>'
-        + chips
-        + "</div>"
-    )
+    return '<div class="severity"><strong>Rider Gap</strong>' + chips + "</div>"
+
+
+def public_name(c):
+    if "gfl" in c.lower().split("_"):
+        return " ".join(
+            "Genfare Link" if w.lower() == "gfl" else w.capitalize()
+            for w in c.split("_")
+        )
+    return c
+
+
+def public_frame(frame):
+    data = frame.rename(columns=public_name).copy()
+    for k in ("src", "present_in", "missing_in", "observed_sources"):
+        if k in data:
+            data[k] = data[k].str.replace("GFL", "Genfare Link", regex=False)
+    return data
 
 
 def label(c):
+    if public_name(c) != c:
+        return public_name(c)
+
     special = {
         "ts": "Transaction Time",
         "src": "Source",
@@ -95,7 +113,8 @@ def annotate(frame, thresholds=DEFAULTS):
         return frame
     data = frame.copy()
     data["gap_pct"] = rates
-    data["Priority"] = [level(x, thresholds) for x in rates]
+    gaps = data[delta or "riders"]
+    data["Priority"] = [level(x, n, thresholds) for x, n in zip(rates, gaps)]
     if delta:
         cols = list(data.columns)
         for key in (delta, "gap_pct"):
@@ -106,7 +125,7 @@ def annotate(frame, thresholds=DEFAULTS):
 
 
 def display(frame, thresholds=DEFAULTS):
-    data = annotate(frame, thresholds)
+    data = public_frame(annotate(frame, thresholds))
     if "Priority" not in data or data.empty:
         return data
     categories = data["Priority"]
@@ -127,9 +146,9 @@ def display(frame, thresholds=DEFAULTS):
     formats = {
         k: "{:,.0f}"
         for k in [
-            "GFL",
+            "Genfare Link",
             "GDS",
-            "unpaired_gfl",
+            "Unpaired Genfare Link",
             "unpaired_gds",
             "assignment_mismatches",
             "riders",
